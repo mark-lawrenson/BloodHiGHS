@@ -1,0 +1,167 @@
+namespace nodelp
+
+/// An LP as the search has it: least cost, columns by column, sides of rows.
+pub struct Model {
+    pub n: u64
+    pub m: u64
+    pub start: Vec<u32>
+    pub index: Vec<Row>
+    pub value: Vec<f64>
+    pub cost: Vec<f64>
+    pub lower: Vec<f64>
+    pub upper: Vec<f64>
+    pub row_lower: Vec<f64>
+    pub row_upper: Vec<f64>
+    pub offset: f64
+}
+
+/// The scaled LP, A x + s = 0. No solve changes it, so every function that only reads it says so.
+pub struct Lp {
+    pub n: u64
+    pub m: u64
+    pub total: u64
+    /// The first slack position. The one before it stands for "not basic".
+    pub cap: u64
+    pub start: Vec<u32>
+    pub index: Vec<Row>
+    pub value: Vec<f64>
+    /// From a scaled value to the LP's own: for a slack to the activity of its row.
+    pub unscale: Table<Var, f64>
+    pub row_scale: Table<Row, f64>
+    pub cost: Table<Var, f64>
+    pub tolerance: Table<Var, f64>
+    /// The least edge weight that a variable can have.
+    pub least: Table<Var, f64>
+    pub offset: f64
+    /// Sums on the slack rows can't cancel to a zero that a later term doesn't notice.
+    pub plain_sums: bool
+}
+
+@inline(always)
+pub fn Lp.slack(lp: Lp, i: Row) -> Var { Var { i: lp.n.to_u32() + i.i } }
+@inline(always)
+pub fn Lp.home(lp: Lp, i: Row) -> Pos { Pos { i: lp.cap.to_u32() + i.i } }
+@inline(always)
+pub fn Lp.nowhere(lp: Lp) -> Pos { Pos { i: lp.cap.to_u32() - 1 } }
+
+/// Bounds of all variables in scaled units, and those of the columns as they were given.
+pub struct Bounds {
+    pub lo: Table<Var, f64>
+    pub up: Table<Var, f64>
+    pub lower: Vec<f64>
+    pub upper: Vec<f64>
+}
+
+/// The power of two that is nearest to v on a log scale.
+pub fn nearest_power(v: f64) -> f64 {
+    let one: u64 = 1 << 52
+    let root: u64 = 0x6A09E667F3BCD
+    let near: u64 = 1 << 20
+    let bits = v.to_bits()
+    let mantissa = bits & (one - 1)
+    let close = mantissa + near >= root && mantissa < root + near
+    if close || bits < one || bits >= 2047 * one { return std.f64.exp2(v.log2().round()) }
+    std.f64.from_bits((bits + (one - root)) & ~(one - 1))
+}
+
+/// Geometric scaling by powers of two, only if the entries are spread.
+priv fn new_scales(q: Model) -> (Vec<f64>, Vec<f64>) {
+    let col = Vec.filled<f64>(q.n, 1.0)
+    let rows = Vec.filled<f64>(q.m, 1.0)
+    let least = INF
+    let most = 0.0
+    for e in q.value {
+        let v = e.abs()
+        if v > 0.0 {
+            least = smaller(least, v)
+            most = larger(most, v)
+        }
+    }
+    if least >= 0.2 && most <= 5.0 { return (move col, move rows) }
+    for pass in 0..4u64 {
+        let lo = Vec.filled<f64>(q.m, INF)
+        let hi = Vec.filled<f64>(q.m, 0.0)
+        for j in 0..q.n {
+            for k in q.start[j]..q.start[j + 1] {
+                let v = q.value[k].abs() * col[j]
+                let i = q.index[k].i
+                lo[i] = smaller(lo[i], v)
+                hi[i] = larger(hi[i], v)
+            }
+        }
+        for i in 0..q.m { rows[i] = if hi[i] > 0.0 { 1.0 / (lo[i] * hi[i]).sqrt() } else { 1.0 } }
+        for j in 0..q.n {
+            let a = INF
+            let b = 0.0
+            for k in q.start[j]..q.start[j + 1] {
+                let v = q.value[k].abs() * rows[q.index[k].i]
+                a = smaller(a, v)
+                b = larger(b, v)
+            }
+            col[j] = if b > 0.0 { 1.0 / (a * b).sqrt() } else { 1.0 }
+        }
+    }
+    for i in 0..q.m { rows[i] = nearest_power(rows[i]) }
+    for j in 0..q.n {
+        let b = 0.0
+        for k in q.start[j]..q.start[j + 1] { b = larger(b, q.value[k].abs() * rows[q.index[k].i]) }
+        col[j] = if b > 0.0 { nearest_power(1.0 / b) } else { 1.0 }
+    }
+    (move col, move rows)
+}
+
+pub fn Lp.scaled(q: Model, max_updates: u64) -> (Lp, Bounds) {
+    let (col, rows) = new_scales(q)
+    let total = q.n + q.m
+    let value = Vec.filled<f64>(q.value.len(), 0.0)
+    let least = Vec.filled<f64>(total, 1.0)
+    let entry = INF
+    for v in q.value {
+        let a = v.abs()
+        if a > 0.0 && a < entry { entry = a }
+    }
+    for j in 0..q.n {
+        let norm = 0.0
+        for k in q.start[j]..q.start[j + 1] {
+            let v = q.value[k] * (col[j] * rows[q.index[k].i])
+            value[k] = v
+            norm += v * v
+        }
+        if norm > 0.0 { least[j] = 1.0 / norm }
+    }
+    if q.n > 0 {
+        let s = col[0]
+        for x in col { s = smaller(s, x) }
+        entry *= s
+    }
+    if q.m > 0 {
+        let s = rows[0]
+        for x in rows { s = smaller(s, x) }
+        entry *= s
+    }
+    let cost = Vec.filled<f64>(total, 0.0)
+    let lo = Vec.filled<f64>(total, 0.0)
+    let up = Vec.filled<f64>(total, 0.0)
+    let tolerance = Vec.filled<f64>(total, 0.0)
+    for j in 0..q.n {
+        cost[j] = q.cost[j] * col[j]
+        lo[j] = q.lower[j] / col[j]
+        up[j] = q.upper[j] / col[j]
+        tolerance[j] = 1.0e-6 * smaller(1.0, 1.0 / col[j])
+    }
+    for i in 0..q.m {
+        lo[q.n + i] = - q.row_upper[i] * rows[i]
+        up[q.n + i] = - q.row_lower[i] * rows[i]
+        tolerance[q.n + i] = 1.0e-6 * smaller(1.0, rows[i])
+        col.push(-1.0 / rows[i])
+    }
+    let lp = Lp {
+        n: q.n, m: q.m, total, cap: q.m + max_updates + 8,
+        start: q.start.clone(), index: q.index.clone(), value: move value,
+        unscale: Table.of(move col), row_scale: Table.of(move rows), cost: Table.of(move cost),
+        tolerance: Table.of(move tolerance), least: Table.of(move least), offset: q.offset,
+        plain_sums: entry > 1.0e-19,
+    }
+    let bounds = Bounds { lo: Table.of(move lo), up: Table.of(move up), lower: q.lower.clone(), upper: q.upper.clone() }
+    (move lp, move bounds)
+}

@@ -1,0 +1,933 @@
+namespace nodelp
+
+/// An entry of L or U: value `t` times `v` is subtracted at `i`.
+@derive(Copy)
+pub struct Entry { pub i: Pos, pub t: Pos, pub v: f64 }
+
+/// L and U between two factorisations. By column for FTRAN, by row for BTRAN, and as one stream of entries in
+/// pivot order for a dense solve. Nothing changes it once it is made.
+pub struct Factor {
+    pub size: u64
+    pub inverse: Vec<f64>
+    pub ls: Vec<u32>
+    pub li: Vec<Pos>
+    pub lv: Vec<f64>
+    pub us: Vec<u32>
+    pub ui: Vec<Pos>
+    pub uv: Vec<f64>
+    pub lrs: Vec<u32>
+    pub lri: Vec<Pos>
+    pub lrv: Vec<f64>
+    pub urs: Vec<u32>
+    pub uri: Vec<Pos>
+    pub urv: Vec<f64>
+    /// Pivots with entries in their column and in their row of L.
+    pub l_cols: Vec<u64>
+    pub l_rows: Vec<u64>
+    pub l_stream: Vec<Entry>
+    pub u_stream: Vec<Entry>
+}
+
+/// Entries of the active columns on the rows whose slack is basic. Columns that enter are added at the end.
+pub struct SlackPart {
+    pub start: Table<Pos, u32>
+    pub end: Table<Pos, u32>
+    pub at: Vec<Pos>
+    pub val: Vec<f64>
+    /// The position of an entry's column, as factorised.
+    pub col: Vec<Pos>
+}
+
+/// What has to be put back in the slack part when an update is taken back.
+@derive(Copy)
+priv struct Undo { start: u32, end: u32, stop: u32 }
+
+/// Product-form updates since the factorisation. They are only appended, so going back is a truncation.
+pub struct Updates {
+    pub at: Vec<Pos>
+    pub start: Vec<u32>
+    pub pos: Vec<Pos>
+    pub val: Vec<f64>
+    pub inverse: Vec<f64>
+    /// Whether the update brought a row into the active part, which then has a short row list.
+    pub joined: Vec<bool>
+    pub row_start: Vec<u32>
+    pub row_pos: Vec<Pos>
+    pub row_val: Vec<f64>
+    priv row_place: Vec<u32>
+    priv undo: Vec<Undo>
+}
+
+/// The inverse of a basis: factor, updates, slack part, and the row of each position.
+pub struct Inverse {
+    pub factor: Factor
+    pub updates: Updates
+    pub slacks: SlackPart
+    pub row_of: Table<Pos, Row>
+    /// Active positions, `factor.size` and the rows that joined.
+    pub active: u64
+}
+
+pub fn Factor.empty() -> Factor {
+    Factor { size: 0, inverse: [], ls: [0], li: [], lv: [], us: [0], ui: [], uv: [], lrs: [0], lri: [], lrv: [],
+        urs: [0], uri: [], urv: [], l_cols: [0], l_rows: [0], l_stream: [], u_stream: [] }
+}
+pub fn Updates.none() -> Updates {
+    Updates { at: [], start: [0], pos: [], val: [], inverse: [], joined: [], row_start: [0], row_pos: [], row_val: [], row_place: [], undo: [] }
+}
+pub fn Inverse.of_slacks(lp: Lp) -> Inverse {
+    let row_of: Table<Pos, Row> = Table.filled(lp.cap + lp.m, Row { i: 0 })
+    for i in 0..lp.m { row_of.put(lp.home(row(i)), row(i)) }
+    Inverse { factor: Factor.empty(), updates: Updates.none(),
+        slacks: SlackPart { start: Table.filled<Pos, u32>(lp.cap, 0), end: Table.filled<Pos, u32>(lp.cap, 0), at: [], val: [], col: [] },
+        row_of: move row_of, active: 0 }
+}
+
+/// Entries by column again by row, in the order of the columns.
+priv fn by_row(k: u64, start: Vec<u32>, at: Vec<Pos>, val: Vec<f64>) -> (Vec<u32>, Vec<Pos>, Vec<f64>) {
+    let from = Vec.filled<u32>(k + 1, 0)
+    for p in at { from[p.i + 1] += 1 }
+    for p in 0..k { from[p + 1] += from[p] }
+    let next = from.clone()
+    let to = Vec.filled(at.len(), Pos { i: 0 })
+    let v = Vec.filled<f64>(at.len(), 0.0)
+    for t in 0..k {
+        for e in start[t]..start[t + 1] {
+            let p = at[e].i
+            let q = next[p]
+            next[p] = q + 1
+            to[q] = pos(t)
+            v[q] = val[e]
+        }
+    }
+    (move from, move to, move v)
+}
+
+/// The inverse that belongs to new pivots.
+pub fn Inverse.of_pivots(lp: Lp, move p: Pivots) -> Inverse {
+    let k = p.row.len()
+    let Pivots { row: rows, inverse, l_start, l_pos, l_val, u_start, u_pos, u_val, s_start, s_end, s_pos, s_val, .. } = move p
+    let (lrs, lri, lrv) = by_row(k, l_start, l_pos, l_val)
+    let (urs, uri, urv) = by_row(k, u_start, u_pos, u_val)
+    let words = lp.cap / 64 + 2
+    let l_cols = Vec.filled<u64>(words, 0)
+    let l_rows = Vec.filled<u64>(words, 0)
+    let l_stream: Vec<Entry> = Vec.with_capacity(l_pos.len())
+    let u_stream: Vec<Entry> = Vec.with_capacity(u_pos.len())
+    let col = Vec.filled(s_pos.len(), Pos { i: 0 })
+    let start: Table<Pos, u32> = Table.filled<Pos, u32>(lp.cap, 0)
+    let end: Table<Pos, u32> = Table.filled<Pos, u32>(lp.cap, 0)
+    let row_of: Table<Pos, Row> = Table.filled(lp.cap + lp.m, Row { i: 0 })
+    for i in 0..lp.m { row_of.put(lp.home(row(i)), row(i)) }
+    for t in 0..k {
+        let p = pos(t)
+        if l_start[t] < l_start[t + 1] { set_bit(mut l_cols, p) }
+        if lrs[t] < lrs[t + 1] { set_bit(mut l_rows, p) }
+        for e in l_start[t]..l_start[t + 1] { l_stream.push(Entry { i: l_pos[e], t: p, v: l_val[e] }) }
+        for e in u_start[t]..u_start[t + 1] { u_stream.push(Entry { i: u_pos[e], t: p, v: u_val[e] * inverse[t] }) }
+        for e in s_start[t]..s_end[t] { col[e] = p }
+        start.put(p, s_start[t])
+        end.put(p, s_end[t])
+        row_of.put(p, rows[t])
+    }
+    Inverse {
+        factor: Factor { size: k, inverse: move inverse, ls: move l_start, li: move l_pos, lv: move l_val, us: move u_start, ui: move u_pos,
+            uv: move u_val, lrs: move lrs, lri: move lri, lrv: move lrv, urs: move urs, uri: move uri, urv: move urv,
+            l_cols: move l_cols, l_rows: move l_rows, l_stream: move l_stream, u_stream: move u_stream },
+        updates: Updates.none(),
+        slacks: SlackPart { start: move start, end: move end, at: move s_pos, val: move s_val, col: move col },
+        row_of: move row_of, active: k,
+    }
+}
+
+/// Whether one loop over all of L and U costs less than a solve by nonzeros.
+@inline(always)
+pub fn Factor.is_dense(f: Factor, seen: f64) -> bool {
+    let k = f.size.to_f64()
+    1.6 * f.num_entries().to_f64() + k < 45.0 * seen * k
+}
+@inline(always)
+pub fn Factor.num_entries(f: Factor) -> u64 { f.l_stream.len() + f.u_stream.len() }
+
+// ------------------------------------------------------------------ tools of the solves
+
+@derive(Copy)
+priv struct PackedColumn {
+    inverse: f64
+    at: Pos
+    slot: u32
+    row_from: u32
+    row_to: u32
+    slots: u32
+    /// Values, none if the update's own entries do with less work.
+    first: u32
+    end: u32
+}
+
+/// The updates once more, for a dense FTRAN: each row that an update touches has a slot, so that the columns
+/// are short and full.
+priv struct Packed {
+    cols: Vec<PackedColumn>
+    slot_of: Table<Pos, u32>
+    pos_of: Vec<Pos>
+    num_slots: u64
+    val: Vec<f64>
+    /// Zero between solves.
+    sums: Vec<f64>
+}
+
+/// Memory of the solves: nothing in it outlives a call but copies of the updates.
+pub struct Tools {
+    priv bits: Vec<u64>
+    priv bits2: Vec<u64>
+    priv packed: Packed
+    /// The updates by row, `stride` to a row, for BTRAN.
+    priv eta: Vec<f64>
+    priv stride: u64
+    priv sums: Vec<f64>
+}
+
+pub fn Tools.new(lp: Lp, max_updates: u64) -> Tools {
+    let stride = (max_updates + 7) / 8 * 8
+    Tools {
+        bits: Vec.filled<u64>(lp.cap / 64 + 2, 0), bits2: Vec.filled<u64>(lp.cap / 64 + 2, 0),
+        packed: Packed { cols: [], slot_of: Table.filled<Pos, u32>(lp.cap, 0), pos_of: Vec.filled(lp.cap + 1, Pos { i: 0 }), num_slots: 1, val: [], sums: Vec.filled<f64>(lp.cap + 16, 0.0) },
+        eta: Vec.filled<f64>(lp.cap * stride, 0.0), stride, sums: Vec.filled<f64>(stride + 8, 0.0),
+    }
+}
+
+/// Forgets the copies of all updates of `inv` but the first ones.
+pub fn Tools.forget(mut t: Tools, inv: Inverse, keep: u64) {
+    if t.packed.cols.len() > keep {
+        t.packed.cols.truncate(keep)
+        let slots = if keep > 0 { t.packed.cols[keep - 1].slots.to_u64() } else { 1 }
+        while t.packed.num_slots > slots {
+            t.packed.num_slots -= 1
+            t.packed.slot_of.put(t.packed.pos_of[t.packed.num_slots], 0)
+        }
+    }
+    for e in keep..inv.updates.at.len() {
+        for q in inv.updates.start[e]..inv.updates.start[e + 1] { t.eta[inv.updates.pos[q].at() * t.stride + e] = 0.0 }
+    }
+}
+/// Copies the updates of an inverse that has come back.
+pub fn Tools.recall(mut t: Tools, inv: Inverse) {
+    for e in 0..inv.updates.at.len() {
+        for q in inv.updates.start[e]..inv.updates.start[e + 1] { t.eta[inv.updates.pos[q].at() * t.stride + e] = inv.updates.val[q] }
+    }
+}
+
+priv fn Packed.catch_up(mut c: Packed, u: Updates) {
+    let end = if c.cols.len() > 0 { c.cols[c.cols.len() - 1].end } else { 0 }
+    for e in c.cols.len()..u.at.len() {
+        let first = end
+        let slot = c.slot_of.at(u.at[e])
+        let entries = (u.start[e + 1] - u.start[e]).to_u64()
+        grow(mut c.val, first.to_u64() + c.num_slots + entries + 8, 0.0)
+        for q in first.to_u64()..first.to_u64() + c.num_slots { c.val[q] = 0.0 }
+        for q in u.start[e]..u.start[e + 1] {
+            let p = u.pos[q]
+            let s = c.slot_of.at(p)
+            if s == 0 {
+                s = c.num_slots.to_u32()
+                c.slot_of.put(p, s)
+                c.pos_of[s] = p
+                c.num_slots += 1
+            }
+            c.val[first + s] = u.val[q]
+        }
+        if 4 * entries >= c.num_slots {
+            end = first + ((c.num_slots.to_u32() + 7) / 8) * 8
+            for q in first + c.num_slots.to_u32()..end { c.val[q] = 0.0 }
+        }
+        c.cols.push(PackedColumn { inverse: u.inverse[e], at: u.at[e], slot, row_from: u.row_start[e], row_to: u.row_start[e + 1],
+            slots: c.num_slots.to_u32(), first, end })
+    }
+}
+
+/// y += v * x, for lengths that are multiples of four.
+@inline(always)
+priv fn add_scaled(mut y: [f64], v: [f64], x: f64) {
+    let f = std.simd.f64x4.splat(x)
+    let k: u64 = 0
+    let n = y.len()
+    while k + 4 <= n {
+        let s = std.simd.f64x4.load_slice(y, k) + std.simd.f64x4.load_slice(v, k) * f
+        std.simd.f64x4.store_slice(s, mut y, k)
+        k += 4
+    }
+}
+
+/// Applies all updates to `a`. The terms of a row are summed up and subtracted at once.
+priv fn Packed.apply(mut c: Packed, u: Updates, mut a: [f64]) {
+    c.catch_up(u)
+    let s = c.sums.view_of_mut()
+    for e in 0..c.cols.len() {
+        let q = c.cols[e]
+        let x = a[q.at.i] - s[q.slot]
+        for r in q.row_from..q.row_to {
+            let l = u.row_pos[r]
+            x -= u.row_val[r] * (a[l.i] - s[c.slot_of.at(l)])
+        }
+        x *= q.inverse
+        a[q.at.i] = x
+        s[q.slot] = 0.0
+        if x == 0.0 { continue }
+        if q.first < q.end {
+            let n = (q.end - q.first).to_u64()
+            add_scaled(mut s[0..n], c.val.view_of()[q.first.to_u64()..q.end.to_u64()], x)
+        } else {
+            for r in u.start[e]..u.start[e + 1] { s[c.slot_of.at(u.pos[r])] += u.val[r] * x }
+        }
+    }
+    for k in 1..c.num_slots {
+        a[c.pos_of[k].i] -= s[k]
+        s[k] = 0.0
+    }
+    // Slot 0 and the padding are zero already, unless this solve overflowed
+    s[0] = 0.0
+    for k in c.num_slots..c.num_slots + 8 { s[k] = 0.0 }
+}
+
+/// Zeroes tiny values, lists the places of the others in ascending order and returns how many.
+priv fn list_nonzeros(mut a: [f64], mut ix: [Pos]) -> u64 {
+    let nz: u64 = 0
+    for p in 0..a.len() {
+        let keep = a[p].abs() > TINY
+        ix[nz] = Pos { i: p.to_u32() }
+        if keep { nz += 1 } else { a[p] = 0.0 }
+    }
+    nz
+}
+
+@inline(always)
+priv fn subtract(mut a: [f64], stream: [Entry]) {
+    for e in stream { a[e.i.i] -= e.v * a[e.t.i] }
+}
+
+/// Solves B x = v on the active positions, in place. The slack rows that `v` was loaded with are listed in
+/// `touched`, and `seen` is the running density of such results.
+pub fn ftran(inv: Inverse, mut t: Tools, cap: u64, mut v: nodelp.desk.Loaded, mut seen: f64) needs { Work } {
+    let f = inv.factor
+    let k0 = f.size
+    let dense = f.is_dense(seen)
+    // L goes by nonzeros in a dense solve too if the right-hand side is sparse. Only zeros are left out then
+    let sparse_l = !dense || 16 * v.nz < f.l_stream.len()
+    let a = v.a.all_mut()
+    let ix = v.ix.view_of_mut()
+    let b = t.bits.view_of_mut()
+    let ns: u64 = 0
+    for k in 0..v.nz {
+        let p = ix[k]
+        if p.at() >= cap {
+            v.touched[ns] = p
+            ns += 1
+        } else if sparse_l && p.at() < k0 {
+            set_bit(mut b, p)
+        }
+    }
+    v.num_touched = ns
+    let words = (k0 >> 6) + 1
+    if sparse_l { l_by_nonzeros(f, mut a, mut b, words, if dense { 0.0 } else { TINY }) }
+    let nk: u64 = 0
+    if dense {
+        let end = k0
+        if sparse_l {
+            end = 0
+            for w in 0..words {
+                if b[w] != 0 { end = 64 * w + 64 - b[w].leading_zeros() }
+                b[w] = 0
+            }
+        } else {
+            subtract(mut a, f.l_stream)
+        }
+        let u = f.u_stream.view_of()
+        let k = f.us[end].to_u64()
+        while k > 0 {
+            k -= 1
+            let e = u[k]
+            a[e.i.i] -= e.v * a[e.t.i]
+        }
+        for p in 0..end { a[p] *= f.inverse[p] }
+    } else {
+        nk = u_by_nonzeros(f, mut a, mut b, words, mut ix)
+    }
+
+    let u = inv.updates
+    let ne = u.at.len()
+    let dense_updates = dense && ne > 0 && u.pos.len().to_f64() > 0.15 * inv.active.to_f64() * ne.to_f64()
+    if dense { Work.count(.DenseEntry, f.num_entries() + k0 + inv.active) }
+    Work.count(.UpdateEntry, if dense_updates { inv.active * ne } else { u.pos.len() })
+    if dense_updates {
+        t.packed.apply(u, mut a)
+    } else {
+        nk = apply_sparse(u, mut a, mut ix, nk, dense)
+    }
+    let k2: u64 = 0
+    if dense {
+        k2 = list_nonzeros(mut a[0..inv.active], mut ix)
+    } else {
+        for k in 0..nk {
+            let p = ix[k]
+            if a[p.i].abs() > TINY {
+                ix[k2] = p
+                k2 += 1
+            } else {
+                a[p.i] = 0.0
+            }
+        }
+    }
+    v.nk = k2
+    v.nz = k2
+    v.ascending = dense
+    Work.count(.SparseEntry, k2)
+    seen += 0.1 * (k2.to_f64() / (inv.active.to_f64() + 1.0) - seen)
+}
+
+priv fn l_by_nonzeros(f: Factor, mut a: [f64], mut b: [u64], words: u64, drop: f64) {
+    for w in 0..words {
+        let done: u64 = 0
+        loop {
+            let q = b[w] & f.l_cols[w] & ~done
+            if q == 0 { break }
+            let s = q.trailing_zeros()
+            done = done | (2 << s).wrapping_sub(1)
+            let t = w * 64 + s
+            let x = a[t]
+            if x.abs() <= drop { continue }
+            for e in f.ls[t]..f.ls[t + 1] {
+                let i = f.li[e]
+                a[i.i] -= f.lv[e] * x
+                set_bit(mut b, i)
+            }
+        }
+    }
+}
+
+priv fn u_by_nonzeros(f: Factor, mut a: [f64], mut b: [u64], words: u64, mut ix: [Pos]) -> u64 {
+    let nk: u64 = 0
+    let w = words
+    while w > 0 {
+        w -= 1
+        while b[w] != 0 {
+            let s = 63 - b[w].leading_zeros()
+            b[w] = b[w] ^ (1 << s)
+            let t = w * 64 + s
+            let x = a[t]
+            if x.abs() <= TINY {
+                a[t] = 0.0
+                continue
+            }
+            x *= f.inverse[t]
+            a[t] = x
+            ix[nk] = pos(t)
+            nk += 1
+            for e in f.us[t]..f.us[t + 1] {
+                let i = f.ui[e]
+                a[i.i] -= f.uv[e] * x
+                set_bit(mut b, i)
+            }
+        }
+    }
+    nk
+}
+
+/// The updates one by one. If not dense, lists the places that become nonzero and returns the length of the list.
+priv fn apply_sparse(u: Updates, mut a: [f64], mut ix: [Pos], listed: u64, dense: bool) -> u64 {
+    let nk = listed
+    for e in 0..u.at.len() {
+        let r = u.at[e]
+        let x = a[r.i]
+        if u.joined[e] {
+            for q in u.row_start[e]..u.row_start[e + 1] { x -= u.row_val[q] * a[u.row_pos[q].i] }
+            if x.abs() <= TINY {
+                a[r.i] = 0.0
+                continue
+            }
+            if !dense {
+                ix[nk] = r
+                nk += 1
+            }
+        } else if x.abs() <= TINY {
+            continue
+        }
+        x *= u.inverse[e]
+        a[r.i] = x
+        if dense {
+            for q in u.start[e]..u.start[e + 1] { a[u.pos[q].i] -= u.val[q] * x }
+        } else {
+            for q in u.start[e]..u.start[e + 1] {
+                let i = u.pos[q]
+                let old = a[i.i]
+                if old == 0.0 {
+                    ix[nk] = i
+                    nk += 1
+                }
+                a[i.i] = marked(old - u.val[q] * x)
+            }
+        }
+    }
+    nk
+}
+
+/// Row `p` of the inverse by position, and its squared norm. `v` is clean at first.
+pub fn btran(inv: Inverse, mut t: Tools, rows: RowLists, place: Table<Var, Pos>, cap: u64, p: Pos, mut v: nodelp.desk.Loaded, mut seen: f64) -> f64 needs { Work } {
+    let f = inv.factor
+    let k0 = f.size
+    let ne = inv.updates.at.len()
+    let own = p.at() >= cap
+    let nk = btran_updates(inv, mut t, rows, place, cap, p, mut v)
+    let dense = f.is_dense(seen)
+    Work.count(.UpdateEntry, nk * ne)
+    if dense { Work.count(.DenseEntry, f.num_entries() + k0) }
+    // Rows that joined are final. The others go through the factor
+    let a = v.a.all_mut()
+    let ix = v.ix.view_of_mut()
+    let b = t.bits.view_of_mut()
+    let b2 = t.bits2.view_of_mut()
+    let out: u64 = 0
+    let norm = 0.0
+    let start = k0
+    for k in 0..nk {
+        let l = ix[k]
+        if l.at() >= k0 {
+            let x = a[l.i]
+            if x.abs() > TINY {
+                v.touched[out] = l
+                out += 1
+                norm += x * x
+            } else {
+                a[l.i] = 0.0
+            }
+        } else if dense {
+            if l.at() < start { start = l.at() }
+        } else {
+            set_bit(mut b, l)
+        }
+    }
+    let words = (k0 >> 6) + 1
+    let kk: u64 = 0
+    if dense {
+        for q in start..k0 { a[q] *= f.inverse[q] }
+        let us = f.u_stream.view_of()
+        for e in us[f.us[start].to_u64()..us.len()] { a[e.t.i] -= e.v * a[e.i.i] }
+        let ls = f.l_stream.view_of()
+        let k = ls.len()
+        while k > 0 {
+            k -= 1
+            let e = ls[k]
+            a[e.t.i] -= e.v * a[e.i.i]
+        }
+        kk = list_nonzeros(mut a[0..k0], mut ix)
+        for k in 0..kk {
+            let x = a[ix[k].i]
+            norm += x * x
+        }
+    } else {
+        for w in 0..words {
+            while b[w] != 0 {
+                let q = w * 64 + b[w].trailing_zeros()
+                b[w] = b[w] & (b[w] - 1)
+                let y = a[q]
+                if y.abs() <= TINY {
+                    a[q] = 0.0
+                    continue
+                }
+                y *= f.inverse[q]
+                a[q] = y
+                set_bit(mut b2, pos(q))
+                for e in f.urs[q]..f.urs[q + 1] {
+                    let i = f.uri[e]
+                    a[i.i] -= f.urv[e] * y
+                    set_bit(mut b, i)
+                }
+            }
+        }
+        let w = words
+        while w > 0 {
+            w -= 1
+            let done: u64 = 0
+            loop {
+                let q = b2[w] & f.l_rows[w] & ~done
+                if q == 0 { break }
+                let s = 63 - q.leading_zeros()
+                done = done | ~((1 << s) - 1)
+                let r = w * 64 + s
+                let y = a[r]
+                for e in f.lrs[r]..f.lrs[r + 1] {
+                    let i = f.lri[e]
+                    a[i.i] -= f.lrv[e] * y
+                    set_bit(mut b2, i)
+                }
+            }
+        }
+        for w in 0..words {
+            let q = b2[w]
+            b2[w] = 0
+            while q != 0 {
+                let r = w * 64 + q.trailing_zeros()
+                q = q & (q - 1)
+                let x = a[r]
+                if x.abs() > TINY {
+                    ix[kk] = pos(r)
+                    kk += 1
+                    norm += x * x
+                } else {
+                    a[r] = 0.0
+                }
+            }
+        }
+    }
+    for k in 0..out {
+        ix[kk] = v.touched[k]
+        kk += 1
+    }
+    v.nk = kk
+    seen += 0.1 * (kk.to_f64() / (inv.active.to_f64() + 1.0) - seen)
+    if own {
+        a[p.i] = 1.0
+        ix[kk] = p
+        kk += 1
+        norm += 1.0
+    }
+    v.nz = kk
+    norm
+}
+
+/// The right-hand side for row `p`, and all updates from the last one back. Returns how many positions are listed.
+priv fn btran_updates(inv: Inverse, mut t: Tools, rows: RowLists, place: Table<Var, Pos>, cap: u64, p: Pos, mut v: nodelp.desk.Loaded) -> u64 {
+    let a = v.a.all_mut()
+    let ix = v.ix.view_of_mut()
+    let nk: u64 = 0
+    if p.at() >= cap {
+        let i = inv.row_of.at(p)
+        let none = (cap - 1).to_u32()
+        for q in rows.active_end.at(i)..rows.start[i.i + 1] {
+            let l = place.at(rows.col[q])
+            if l.i != none {
+                a[l.i] = - rows.val[q]
+                ix[nk] = l
+                nk += 1
+            }
+        }
+    } else {
+        a[p.i] = 1.0
+        ix[0] = p
+        nk = 1
+    }
+    let u = inv.updates
+    let num = u.at.len()
+    if num == 0 { return nk }
+    let blocks = (num + 7) / 8 * 8
+    let g = t.sums.view_of_mut()
+    let eta = t.eta.view_of()
+    let stride = t.stride
+    for k in 0..nk {
+        let at = ix[k].at() * stride
+        add_scaled(mut g[0..blocks], eta[at..at + blocks], a[ix[k].i])
+    }
+    let e = num
+    while e > 0 {
+        e -= 1
+        let r = u.at[e]
+        let before = (e + 7) / 8 * 8
+        let old = a[r.i]
+        let s = g[e]
+        if old == 0.0 && s == 0.0 { continue }
+        let new = (old - s) * u.inverse[e]
+        if new.abs() <= TINY { new = 0.0 }
+        if old == 0.0 {
+            ix[nk] = r
+            nk += 1
+        }
+        a[r.i] = marked(new)
+        let at = r.at() * stride
+        add_scaled(mut g[0..before], eta[at..at + before], new - old)
+        if u.joined[e] && new != 0.0 {
+            for q in u.row_start[e]..u.row_start[e + 1] {
+                let l = u.row_pos[q]
+                let dv = - u.row_val[q] * new
+                let was = a[l.i]
+                if was == 0.0 {
+                    ix[nk] = l
+                    nk += 1
+                }
+                a[l.i] = marked(was + dv)
+                let at = l.at() * stride
+                add_scaled(mut g[0..before], eta[at..at + before], dv)
+            }
+        }
+    }
+    for k in 0..blocks { g[k] = 0.0 }
+    nk
+}
+
+/// Appends the update by which the variable at `r` gives way to the one whose column is `v`. Returns the
+/// position of the new variable.
+pub fn Inverse.update(mut inv: Inverse, mut t: Tools, rows: RowLists, place: Table<Var, Pos>, cap: u64, r: Pos, alpha: f64, v: nodelp.desk.Loaded) -> Pos {
+    let e = inv.updates.at.len()
+    let np = r
+    let stop = inv.slacks.at.len().to_u32()
+    if r.at() >= cap {
+        let i = inv.row_of.at(r)
+        np = pos(inv.active)
+        inv.active += 1
+        for q in rows.active_end.at(i)..rows.start[i.i + 1] {
+            let l = place.at(rows.col[q])
+            if l.at() == cap - 1 { continue }
+            inv.updates.row_pos.push(l)
+            inv.updates.row_val.push(rows.val[q])
+            let kept = inv.slacks.drop_entry(l, r)
+            inv.updates.row_place.push(kept)
+        }
+        inv.row_of.put(np, i)
+        inv.updates.joined.push(true)
+        inv.updates.undo.push(Undo { start: 0, end: 0, stop })
+    } else {
+        inv.updates.joined.push(false)
+        inv.updates.undo.push(Undo { start: inv.slacks.start.at(r), end: inv.slacks.end.at(r), stop })
+    }
+    inv.updates.row_start.push(inv.updates.row_pos.len().to_u32())
+    inv.updates.at.push(np)
+    inv.updates.inverse.push(1.0 / alpha)
+    let a = v.a.all()
+    for k in 0..v.nk {
+        let p = v.ix[k]
+        if p == r { continue }
+        let x = a[p.i]
+        inv.updates.pos.push(p)
+        inv.updates.val.push(x)
+        t.eta[p.at() * t.stride + e] = x
+    }
+    inv.updates.start.push(inv.updates.pos.len().to_u32())
+    np
+}
+
+/// Takes the entry on row `r` out of the column at `l` and returns where it stood. It goes behind the others.
+priv fn SlackPart.drop_entry(mut s: SlackPart, l: Pos, r: Pos) -> u32 {
+    let last = s.end.at(l) - 1
+    s.end.put(l, last)
+    let q = s.start.at(l)
+    while q <= last {
+        if s.at[q] == r {
+            s.at.swap(q.to_u64(), last.to_u64())
+            s.val.swap(q.to_u64(), last.to_u64())
+            return q
+        }
+        q += 1
+    }
+    last
+}
+
+/// The slack-row entries of the variable `j`, which has entered at `p`.
+pub fn Inverse.add_column(mut inv: Inverse, lp: Lp, home: Table<Row, Pos>, p: Pos, j: Var) {
+    inv.slacks.start.put(p, inv.slacks.at.len().to_u32())
+    if j.at() < lp.n {
+        for k in lp.start[j.i]..lp.start[j.i + 1] {
+            let l = home.at(lp.index[k])
+            if l.at() >= lp.cap {
+                inv.slacks.at.push(l)
+                inv.slacks.val.push(lp.value[k])
+            }
+        }
+    }
+    inv.slacks.end.put(p, inv.slacks.at.len().to_u32())
+}
+
+/// Takes updates back until `keep` are left. Rows that had joined go back to their slack position. With
+/// `order`, the entries of the slack part get the order that they had, which later sums depend on.
+pub fn Inverse.rewind(mut inv: Inverse, mut t: Tools, lp: Lp, mut home: Table<Row, Pos>, keep: u64, order: bool) {
+    t.forget(inv, keep)
+    let e = inv.updates.at.len()
+    while e > keep {
+        e -= 1
+        let np = inv.updates.at[e]
+        let undo = inv.updates.undo[e]
+        inv.slacks.start.put(np, undo.start)
+        inv.slacks.end.put(np, undo.end)
+        inv.slacks.at.truncate(undo.stop.to_u64())
+        inv.slacks.val.truncate(undo.stop.to_u64())
+        if inv.updates.joined[e] {
+            let i = inv.row_of.at(np)
+            home.put(i, lp.home(i))
+            inv.active -= 1
+            let q = inv.updates.row_start[e + 1]
+            while q > inv.updates.row_start[e] {
+                q -= 1
+                let l = inv.updates.row_pos[q]
+                let last = inv.slacks.end.at(l)
+                inv.slacks.end.put(l, last + 1)
+                if order {
+                    inv.slacks.at.swap(inv.updates.row_place[q].to_u64(), last.to_u64())
+                    inv.slacks.val.swap(inv.updates.row_place[q].to_u64(), last.to_u64())
+                }
+            }
+        }
+    }
+    let entries = inv.updates.start[keep].to_u64()
+    let row_entries = inv.updates.row_start[keep].to_u64()
+    inv.updates.at.truncate(keep)
+    inv.updates.start.truncate(keep + 1)
+    inv.updates.pos.truncate(entries)
+    inv.updates.val.truncate(entries)
+    inv.updates.inverse.truncate(keep)
+    inv.updates.joined.truncate(keep)
+    inv.updates.row_start.truncate(keep + 1)
+    inv.updates.row_pos.truncate(row_entries)
+    inv.updates.row_val.truncate(row_entries)
+    inv.updates.row_place.truncate(row_entries)
+    inv.updates.undo.truncate(keep)
+}
+
+/// Solves B' y = c for a cost of each active position, in place.
+pub fn solve_duals(inv: Inverse, mut y: [f64]) {
+    let u = inv.updates
+    let f = inv.factor
+    let e = u.at.len()
+    while e > 0 {
+        e -= 1
+        let s = y[u.at[e].i]
+        for q in u.start[e]..u.start[e + 1] { s -= u.val[q] * y[u.pos[q].i] }
+        s *= u.inverse[e]
+        y[u.at[e].i] = s
+        if u.joined[e] {
+            for q in u.row_start[e]..u.row_start[e + 1] { y[u.row_pos[q].i] -= u.row_val[q] * s }
+        }
+    }
+    for t in 0..f.size {
+        let v = y[t]
+        if v == 0.0 { continue }
+        v *= f.inverse[t]
+        y[t] = v
+        for q in f.urs[t]..f.urs[t + 1] { y[f.uri[q].i] -= f.urv[q] * v }
+    }
+    let t = f.size
+    while t > 0 {
+        t -= 1
+        let v = y[t]
+        if v == 0.0 { continue }
+        for q in f.lrs[t]..f.lrs[t + 1] { y[f.lri[q].i] -= f.lrv[q] * v }
+    }
+}
+
+// ------------------------------------------------------------------ slack rows
+
+/// Subtracts the active columns of `v` times their values on the slack rows, and lists the rows that become
+/// nonzero in `touched`. A row can be listed twice.
+pub fn SlackPart.subtract(s: SlackPart, plain: bool, mut v: nodelp.desk.Loaded) {
+    let a = v.a.all_mut()
+    let ns = v.num_touched
+    let at = s.at.view_of()
+    let val = s.val.view_of()
+    for k in 0..v.nk {
+        let p = v.ix[k]
+        let f = - a[p.i]
+        for e in s.start.at(p)..s.end.at(p) {
+            let i = at[e]
+            let old = a[i.i]
+            let new = old + val[e] * f
+            v.touched[ns] = i
+            if old == 0.0 { ns += 1 }
+            a[i.i] = if plain { new } else { marked(new) }
+        }
+    }
+    v.num_touched = ns
+}
+
+/// The same without the list of the rows. As a stream, one loop goes over the entries of all columns.
+pub fn SlackPart.sums(s: SlackPart, u: Updates, k0: u64, active: u64, mut bits: Vec<u64>, stream: bool, mut v: nodelp.desk.Loaded) {
+    let a = v.a.all_mut()
+    if !stream {
+        for k in 0..v.nk { s.column(v.ix[k], mut a) }
+        return
+    }
+    let b = bits.view_of_mut()
+    for r in u.at { if r.at() < k0 { set_bit(mut b, r) } }
+    let p: u64 = 0
+    for w in 0..(k0 >> 6) + 1 {
+        while b[w] != 0 {
+            let r = w * 64 + b[w].trailing_zeros()
+            b[w] = b[w] & (b[w] - 1)
+            s.run(p, r, mut a)
+            s.column(pos(r), mut a)
+            p = r + 1
+        }
+    }
+    s.run(p, k0, mut a)
+    for q in k0..active { s.column(pos(q), mut a) }
+}
+@inline(always)
+priv fn SlackPart.column(s: SlackPart, p: Pos, mut a: [f64]) {
+    let f = - a[p.i]
+    for e in s.start.at(p)..s.end.at(p) { a[s.at[e].i] += s.val[e] * f }
+}
+@inline(always)
+priv fn SlackPart.run(s: SlackPart, p: u64, q: u64, mut a: [f64]) {
+    if p == q { return }
+    for e in s.start.at(pos(p))..s.end.at(pos(q - 1)) { a[s.at[e].i] -= s.val[e] * a[s.col[e].i] }
+}
+/// The tools' bit set is free between solves.
+pub fn Tools.slack_sums(mut t: Tools, inv: Inverse, stream: bool, mut v: nodelp.desk.Loaded) {
+    inv.slacks.sums(inv.updates, inv.factor.size, inv.active, mut t.bits, stream, mut v)
+}
+
+/// Moves the values on the slack rows from `a` to `sl`, without the tiny ones, and lists their rows.
+pub fn pack(mut v: nodelp.desk.Loaded) {
+    let a = v.a.all_mut()
+    let nz: u64 = 0
+    for k in 0..v.num_touched {
+        let i = v.touched[k]
+        let t = a[i.i]
+        a[i.i] = 0.0
+        v.ix[v.nk + nz] = i
+        v.sl[nz] = t
+        if t.abs() > TINY { nz += 1 }
+    }
+    v.nz = v.nk + nz
+    v.num_touched = 0
+    v.packed = true
+}
+@inline(always)
+pub fn value_at(v: nodelp.desk.Loaded, k: u64) -> f64 { if k < v.nk { v.a.at(v.ix[k]) } else { v.sl[k - v.nk] } }
+
+/// The squared norm of the row of the inverse whose right-hand side is loaded in `v`, without updates. Drops
+/// nothing, adds from the last pivot to the first, and leaves `v` clean.
+pub fn row_norm(f: Factor, mut t: Tools, mut v: nodelp.desk.Loaded) -> f64 {
+    let a = v.a.all_mut()
+    let b = t.bits.view_of_mut()
+    let b2 = t.bits2.view_of_mut()
+    for k in 0..v.nz { set_bit(mut b, v.ix[k]) }
+    v.nz = 0
+    let words = (f.size >> 6) + 1
+    for w in 0..words {
+        while b[w] != 0 {
+            let q = w * 64 + b[w].trailing_zeros()
+            b[w] = b[w] & (b[w] - 1)
+            let y = a[q] * f.inverse[q]
+            a[q] = y
+            set_bit(mut b2, pos(q))
+            for e in f.urs[q]..f.urs[q + 1] {
+                a[f.uri[e].i] -= f.urv[e] * y
+                set_bit(mut b, f.uri[e])
+            }
+        }
+    }
+    let norm = 0.0
+    let w = words
+    while w > 0 {
+        w -= 1
+        while b2[w] != 0 {
+            let s = 63 - b2[w].leading_zeros()
+            b2[w] = b2[w] ^ (1 << s)
+            let q = w * 64 + s
+            let y = a[q]
+            a[q] = 0.0
+            norm += y * y
+            for e in f.lrs[q]..f.lrs[q + 1] {
+                a[f.lri[e].i] -= f.lrv[e] * y
+                set_bit(mut b2, f.lri[e])
+            }
+        }
+    }
+    norm
+}

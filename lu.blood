@@ -1,0 +1,567 @@
+namespace nodelp
+
+/// What a row of the basis is while it is factorised. The states share one integer, because the inner loops
+/// sort entries by its sign, but only the names below can make or read one.
+@derive(Copy, Eq)
+priv struct Mark { raw: i32 }
+priv const OPEN: Mark = Mark { raw: -1 }
+priv const SINGLE: Mark = Mark { raw: -2 }
+
+/// L and U of a basis without its slack rows, by column, and the pivots in order.
+pub struct Pivots {
+    pub row: Vec<Row>
+    pub col: Vec<Var>
+    pub inverse: Vec<f64>
+    pub l_start: Vec<u32>
+    pub l_pos: Vec<Pos>
+    pub l_val: Vec<f64>
+    pub u_start: Vec<u32>
+    pub u_pos: Vec<Pos>
+    pub u_val: Vec<f64>
+    pub s_start: Vec<u32>
+    pub s_end: Vec<u32>
+    /// Entries on the rows whose slack is basic.
+    pub s_pos: Vec<Pos>
+    pub s_val: Vec<f64>
+}
+
+pub struct Singular { pub pivots: u64 }
+
+priv const SHIFT: u64 = 40
+priv const THRESHOLD: f64 = 0.1
+priv const LEAST_PIVOT: f64 = 1.0e-10
+priv const NOTHING: f64 = 1.0e-14
+priv const NONE: u32 = std.u32.MAX
+
+@derive(Copy)
+priv struct Column {
+    begin: u32
+    num: u32
+    /// The entries on rows that have pivoted, from the last one back.
+    out: u32
+    end: u32
+    least: f64
+}
+@derive(Copy)
+priv struct Line {
+    begin: u32
+    num: u32
+    room: u32
+    before: u32
+    /// The last pivot whose column has an entry here.
+    step: u32
+    row: Row
+}
+
+/// Rows or columns by their number of entries, the newest first. The order decides ties.
+priv struct Counts {
+    head: Vec<u32>
+    next: Vec<u32>
+    prev: Vec<u32>
+}
+priv fn Counts.reset(mut c: Counts, n: u64) {
+    c.head.clear()
+    c.next.clear()
+    c.prev.clear()
+    for k in 0..n + 1 { c.head.push(NONE) }
+    for k in 0..n {
+        c.next.push(NONE)
+        c.prev.push(NONE)
+    }
+}
+@inline(always)
+priv fn Counts.link(mut c: Counts, i: u32, count: u32) {
+    let next = c.head[count]
+    c.prev[i] = NONE
+    c.next[i] = next
+    c.head[count] = i
+    if next != NONE { c.prev[next] = i }
+}
+@inline(always)
+priv fn Counts.unlink(mut c: Counts, i: u32, count: u32) {
+    let prev = c.prev[i]
+    let next = c.next[i]
+    if prev != NONE { c.next[prev] = next } else { c.head[count] = next }
+    if next != NONE { c.prev[next] = prev }
+}
+
+/// Memory of the factorisation that is kept from one to the next.
+pub struct Bench {
+    priv mark: Vec<Mark>
+    priv count: Vec<u64>
+    priv watch: Vec<(u32, u32)>
+    priv todo: Vec<u32>
+    priv cols: Vec<Column>
+    priv lines: Vec<Line>
+    priv by_col: Counts
+    priv by_row: Counts
+    priv ci: Vec<u32>
+    priv cv: Vec<f64>
+    priv ri: Vec<u32>
+    priv multiplier: Vec<f64>
+    priv stamp: Vec<u32>
+}
+pub fn Bench.new(m: u64) -> Bench {
+    Bench {
+        mark: Vec.filled(m, OPEN), count: Vec.filled<u64>(m, 0), watch: [], todo: [], cols: [], lines: [],
+        by_col: Counts { head: [], next: [], prev: [] }, by_row: Counts { head: [], next: [], prev: [] },
+        ci: [], cv: [], ri: [], multiplier: [], stamp: [],
+    }
+}
+
+@inline(always)
+priv fn seek(a: [u32], from: u32, x: u32) -> u32 {
+    let k = from
+    while a[k] != x { k += 1 }
+    k
+}
+
+/// The least size of a pivot that keeps the growth of a column in bounds.
+priv fn least_pivot(v: [f64]) -> f64 {
+    let most = 0.0
+    for x in v { most = larger(most, x.abs()) }
+    larger(most * THRESHOLD, LEAST_PIVOT)
+}
+
+/// Factorises the columns `cols` on the rows `rows`; the slacks of all other rows are basic. The pivots and
+/// the order of every entry are those of HFactor::build, and so are the last bits.
+pub fn factorise(mut w: Bench, lp: Lp, move cols: Vec<Var>, rows: Vec<Row>) -> Pivots fails { Singular } {
+    let nc = cols.len()
+    let cap = lp.cap.to_i32()
+    for i in 0..lp.m { w.mark[i] = Mark { raw: cap + i.to_i32() } }
+    for r in rows {
+        w.mark[r.i] = OPEN
+        w.count[r.i] = 0
+    }
+    let p = Pivots {
+        row: Vec.with_capacity(nc), col: Vec.with_capacity(nc), inverse: Vec.with_capacity(nc),
+        l_start: [0], l_pos: [], l_val: [], u_start: [0], u_pos: [], u_val: [], s_start: [], s_end: [], s_pos: [], s_val: [],
+    }
+    // Unit columns pivot at once. The others are counted by row
+    let one: u64 = 1 << SHIFT
+    let num: u64 = 0
+    for t in 0..nc {
+        let j = cols[t]
+        let begin = lp.start[j.i]
+        let end = lp.start[j.i + 1]
+        if end - begin == 1 && lp.value[begin] == 1.0 && w.mark[lp.index[begin].i] == OPEN {
+            let i = lp.index[begin]
+            w.mark[i.i] = Mark { raw: p.row.len().to_i32() }
+            p.pivot(i, j, 1.0, 0)
+            continue
+        }
+        for e in begin..end { w.count[lp.index[e].i] += one + num }
+        cols[num] = j
+        num += 1
+    }
+    for r in rows {
+        if w.mark[r.i].raw < 0 && w.count[r.i] >> SHIFT == 1 { w.mark[r.i] = SINGLE }
+    }
+    w.singletons(lp, cols, num, mut p)?
+    let first = p.l_pos.len()
+    if w.todo.len() > 0 { w.kernel(lp, cols, rows, mut p)? }
+    // L was written before the pivots of its rows were known
+    for e in 0..first { p.l_pos[e] = Pos { i: w.mark[p.l_pos[e].i].raw.to_u32() } }
+    for e in first..p.l_pos.len() { p.l_pos[e] = Pos { i: w.lines[p.l_pos[e].i].step } }
+    move p
+}
+
+@inline(always)
+priv fn Pivots.pivot(mut p: Pivots, i: Row, j: Var, inverse: f64, slack_from: u64) {
+    p.row.push(i)
+    p.col.push(j)
+    p.inverse.push(inverse)
+    p.s_start.push(slack_from.to_u32())
+    p.s_end.push(p.s_pos.len().to_u32())
+    p.l_start.push(p.l_pos.len().to_u32())
+    p.u_start.push(p.u_pos.len().to_u32())
+}
+
+/// Takes the pivots that need no elimination. After the first pass a column is read again only if one of
+/// two of its open rows has pivoted or became a singleton. Leaves the rest in `todo`.
+priv fn Bench.singletons(mut w: Bench, lp: Lp, cols: Vec<Var>, num: u64, mut p: Pivots) fails { Singular } {
+    let one: u64 = 1 << SHIFT
+    w.watch.clear()
+    w.todo.clear()
+    for t in 0..num {
+        w.watch.push((0, 0))
+        w.todo.push(t.to_u32())
+    }
+    let first = true
+    while w.todo.len() > 0 {
+        let left = w.todo.len()
+        let keep: u64 = 0
+        for q in 0..left {
+            let t = w.todo[q]
+            if !first {
+                let (a, b) = w.watch[t]
+                if w.mark[a] == OPEN && w.mark[b] == OPEN {
+                    w.todo[keep] = t
+                    keep += 1
+                    continue
+                }
+            }
+            // Write the entries behind those of the factors, as if this were a pivot
+            let j = cols[t]
+            let l0 = p.l_pos.len()
+            let u0 = p.u_pos.len()
+            let s0 = p.s_pos.len()
+            for e in lp.start[j.i]..lp.start[j.i + 1] {
+                let i = lp.index[e]
+                let at = w.mark[i.i].raw
+                let v = lp.value[e]
+                if at < 0 {
+                    p.l_pos.push(Pos { i: i.i })
+                    p.l_val.push(v)
+                } else if at.to_u64() < lp.cap {
+                    p.u_pos.push(Pos { i: at.to_u32() })
+                    p.u_val.push(v)
+                } else {
+                    p.s_pos.push(Pos { i: at.to_u32() })
+                    p.s_val.push(v)
+                }
+            }
+            let na = p.l_pos.len()
+            if na == l0 { fail Singular { pivots: p.row.len() } }
+            let e = l0
+            if na - l0 > 1 {
+                while e < na && w.mark[p.l_pos[e].i] != SINGLE { e += 1 }
+                if e == na {
+                    w.watch[t] = (p.l_pos[l0].i, p.l_pos[l0 + 1].i)
+                    p.l_pos.truncate(l0)
+                    p.l_val.truncate(l0)
+                    p.u_pos.truncate(u0)
+                    p.u_val.truncate(u0)
+                    p.s_pos.truncate(s0)
+                    p.s_val.truncate(s0)
+                    w.todo[keep] = t
+                    keep += 1
+                    continue
+                }
+            }
+            let i = p.l_pos[e]
+            let inverse = 1.0 / p.l_val[e]
+            let to = l0
+            for f in l0..na {
+                if f == e { continue }
+                let r = p.l_pos[f].i
+                p.l_pos[to] = Pos { i: r }
+                p.l_val[to] = p.l_val[f] * inverse
+                to += 1
+                w.count[r] -= one + t.to_u64()
+                if w.count[r] >> SHIFT == 1 {
+                    w.mark[r] = SINGLE
+                    let c = w.count[r] & (one - 1)
+                    let (a, b) = w.watch[c]
+                    w.watch[c] = (r, b)
+                }
+            }
+            p.l_pos.truncate(to)
+            p.l_val.truncate(to)
+            w.mark[i.i] = Mark { raw: p.row.len().to_i32() }
+            p.pivot(Row { i: i.i }, j, inverse, s0)
+        }
+        w.todo.truncate(keep)
+        if keep == left { break }
+        first = false
+    }
+}
+
+/// Markowitz pivots for what is left.
+priv fn Bench.kernel(mut w: Bench, lp: Lp, cols: Vec<Var>, rows: Vec<Row>, mut p: Pivots) fails { Singular } {
+    let nk = w.todo.len()
+    w.load(lp, cols, rows, p.row.len())?
+    w.multiplier.clear()
+    w.stamp.clear()
+    for k in 0..nk {
+        w.multiplier.push(0.0)
+        w.stamp.push(0)
+    }
+    let step: u32 = 0
+    for done in 0..nk {
+        let k = p.row.len().to_u32()
+        let (pc, pr, pe) = w.search(nk, nk - 1 - done) ?? (NONE, NONE, NONE)
+        if pc == NONE { fail Singular { pivots: k.to_u64() } }
+
+        // Take the pivot out of its column and its row
+        let c = w.cols[pc]
+        let r = w.lines[pr]
+        let pivot = w.cv[pe]
+        if pivot.abs() < LEAST_PIVOT { fail Singular { pivots: k.to_u64() } }
+        w.by_col.unlink(pc, c.num)
+        w.by_row.unlink(pr, r.num)
+        let n = c.num - 1
+        w.ci[pe] = w.ci[c.begin + n]
+        w.cv[pe] = w.cv[c.begin + n]
+        let others = r.num - 1
+        let re = seek(w.ri, r.begin, pc)
+        w.ri[re] = w.ri[r.begin + others]
+
+        // The rest of the column goes to L. Each row makes room for the fill that it may get
+        let l0 = p.l_pos.len()
+        for e in c.begin..c.begin + n {
+            let i = w.ci[e]
+            let v = w.cv[e] / pivot
+            p.l_pos.push(Pos { i })
+            p.l_val.push(v)
+            w.multiplier[i] = v
+            let x = w.lines[i]
+            x.before = x.num
+            x.step = k
+            x.num -= 1
+            let at = seek(w.ri, x.begin, pc)
+            w.ri[at] = w.ri[x.begin + x.num]
+            if x.num + others > x.room {
+                x.room = 2 * (x.num + others)
+                let top = w.ri.len().to_u32()
+                for q in 0..x.num {
+                    let old = w.ri[x.begin + q]
+                    w.ri.push(old)
+                }
+                for q in x.num..x.room { w.ri.push(0) }
+                x.begin = top
+            }
+            w.lines[i] = x
+        }
+        let l1 = p.l_pos.len()
+
+        // The entries above go to U, the last one first
+        let s0 = p.s_pos.len()
+        let j = cols[w.todo[pc]]
+        for e in c.out..c.end {
+            p.u_pos.push(Pos { i: w.ci[e] })
+            p.u_val.push(w.cv[e])
+        }
+        let e = lp.start[j.i + 1]
+        while e > lp.start[j.i] {
+            e -= 1
+            let at = w.mark[lp.index[e].i].raw
+            if at < 0 { continue }
+            if at.to_u64() < lp.cap {
+                p.u_pos.push(Pos { i: at.to_u32() })
+                p.u_val.push(lp.value[e])
+            } else {
+                p.s_pos.push(Pos { i: at.to_u32() })
+                p.s_val.push(lp.value[e])
+            }
+        }
+        for q in r.begin..r.begin + others {
+            step += 1
+            w.eliminate(w_col(w.ri, q), pr, k, step, p.l_pos.view_of()[l0..l1], p.l_val.view_of()[l0..l1])
+        }
+        for e in l0..l1 {
+            let i = p.l_pos[e].i
+            w.multiplier[i] = 0.0
+            let x = w.lines[i]
+            if x.num != x.before {
+                w.by_row.unlink(i, x.before)
+                w.by_row.link(i, x.num)
+            }
+        }
+        w.lines[pr].step = k
+        p.pivot(r.row, j, 1.0 / pivot, s0)
+    }
+    for q in 0..nk { w.mark[w.lines[q].row.i] = Mark { raw: w.lines[q].step.to_i32() } }
+}
+@inline(always)
+priv fn w_col(ri: Vec<u32>, q: u32) -> u32 { ri[q] }
+
+/// Numbers the open rows in increasing order and copies the rest of the basis, by row and by column.
+priv fn Bench.load(mut w: Bench, lp: Lp, cols: Vec<Var>, rows: Vec<Row>, done: u64) fails { Singular } {
+    let nk = w.todo.len()
+    let open: Vec<u32> = []
+    for r in rows { if w.mark[r.i].raw < 0 { open.push(r.i) } }
+    std.slice.sort_u32(mut open)
+    w.by_row.reset(nk)
+    w.by_col.reset(nk)
+    w.lines.clear()
+    w.cols.clear()
+    let top: u32 = 0
+    for q in 0..open.len() {
+        let i = open[q]
+        let num = (w.count[i] >> SHIFT).to_u32()
+        if num == 0 { fail Singular { pivots: done } }
+        w.lines.push(Line { begin: top, num: 0, room: 2 * num, before: 0, step: NONE, row: Row { i } })
+        top += 2 * num
+        w.by_row.link(q.to_u32(), num)
+        w.mark[i] = Mark { raw: -1 - q.to_i32() }
+    }
+    w.ri.clear()
+    for q in 0..top { w.ri.push(0) }
+    w.ci.clear()
+    w.cv.clear()
+    for c in 0..nk {
+        let j = cols[w.todo[c]]
+        let begin = w.ci.len().to_u32()
+        for e in lp.start[j.i]..lp.start[j.i + 1] {
+            let at = w.mark[lp.index[e].i].raw
+            if at >= 0 { continue }
+            let i = (-1 - at).to_u32()
+            w.ci.push(i)
+            w.cv.push(lp.value[e])
+            let x = w.lines[i]
+            w.ri[x.begin + x.num] = c.to_u32()
+            w.lines[i].num = x.num + 1
+        }
+        let num = w.ci.len().to_u32() - begin
+        for q in 0..num {
+            w.ci.push(0)
+            w.cv.push(0.0)
+        }
+        let end = w.ci.len().to_u32()
+        w.cols.push(Column { begin, num, out: end, end, least: -1.0 })
+        w.by_col.link(c.to_u32(), num)
+    }
+}
+
+/// The pivot of least merit as HFactor finds it: its column, its row and its place in the column.
+priv fn Bench.search(mut w: Bench, nk: u64, left: u64) -> Option<(u32, u32, u32)> {
+    let c1 = w.by_col.head[1]
+    if c1 != NONE {
+        let pe = w.cols[c1].begin
+        return .Some((c1, w.ci[pe], pe))
+    }
+    let r1 = w.by_row.head[1]
+    if r1 != NONE {
+        let c = w.ri[w.lines[r1].begin]
+        return .Some((c, r1, seek(w.ci, w.cols[c].begin, r1)))
+    }
+    let limit = if left < 8 { left } else { 8 }
+    let tried: u64 = 0
+    let merit: u64 = std.u64.MAX
+    let best: Option<(u32, u32, u32)> = .None
+    for count in 2..nk + 1 {
+        let other = count - 1
+        // Whatever is not read yet has at least this merit
+        if merit <= other * other { return best }
+        let enough = false
+        let c = w.by_col.head[count]
+        while c != NONE {
+            let begin = w.cols[c].begin
+            if w.cols[c].least < 0.0 { w.cols[c].least = least_pivot(w.cv.view_of()[begin.to_u64()..begin.to_u64() + count]) }
+            let least = w.cols[c].least
+            for e in begin..begin + count.to_u32() {
+                let r = w.ci[e]
+                let m = other * (w.lines[r].num - 1).to_u64()
+                if m < merit && w.cv[e].abs() >= least {
+                    merit = m
+                    best = .Some((c, r, e))
+                }
+            }
+            if merit <= other * other { return best }
+            tried += 1
+            // HFactor still reads one row then
+            if tried > limit && best is .Some(_) {
+                enough = true
+                break
+            }
+            c = w.by_col.next[c]
+        }
+        if !enough && merit <= other * count { return best }
+        let r = w.by_row.head[count]
+        while r != NONE {
+            let begin = w.lines[r].begin
+            for e in begin..begin + count.to_u32() {
+                let c = w.ri[e]
+                let x = w.cols[c]
+                let m = other * (x.num - 1).to_u64()
+                if m >= merit { continue }
+                let f = seek(w.ci, x.begin, r)
+                if x.least < 0.0 {
+                    x.least = least_pivot(w.cv.view_of()[x.begin.to_u64()..(x.begin + x.num).to_u64()])
+                    w.cols[c].least = x.least
+                }
+                if w.cv[f].abs() >= x.least {
+                    merit = m
+                    best = .Some((c, r, f))
+                }
+            }
+            if merit <= other * count { return best }
+            tried += 1
+            if enough || tried > limit && best is .Some(_) { return best }
+            r = w.by_row.next[r]
+        }
+        if enough { return best }
+    }
+    best
+}
+
+/// Subtracts the pivot column, whose multipliers are `lv` on the rows `li`, from the column `c`.
+priv fn Bench.eliminate(mut w: Bench, c: u32, pr: u32, k: u32, step: u32, li: [Pos], lv: [f64]) {
+    let x = w.cols[c]
+    let before = x.num
+    let n = li.len().to_u32()
+    x.least = -1.0
+    let f = seek(w.ci, x.begin, pr)
+    let u = w.cv[f]
+    x.num -= 1
+    w.ci[f] = w.ci[x.begin + x.num]
+    w.cv[f] = w.cv[x.begin + x.num]
+    x.out -= 1
+    w.ci[x.out] = k
+    w.cv[x.out] = u
+    if n > 0 {
+        if x.begin + x.num + n > x.out {
+            let above = x.end - x.out
+            let room = 2 * (x.num + n + above)
+            let top = w.ci.len().to_u32()
+            for q in 0..room {
+                w.ci.push(0)
+                w.cv.push(0.0)
+            }
+            for q in 0..x.num {
+                w.ci[top + q] = w.ci[x.begin + q]
+                w.cv[top + q] = w.cv[x.begin + q]
+            }
+            for q in 0..above {
+                w.ci[top + room - above + q] = w.ci[x.out + q]
+                w.cv[top + room - above + q] = w.cv[x.out + q]
+            }
+            x.begin = top
+            x.end = top + room
+            x.out = x.end - above
+        }
+        let small = false
+        for e in x.begin..x.begin + x.num {
+            let r = w.ci[e]
+            let v = w.cv[e] - u * w.multiplier[r]
+            w.cv[e] = v
+            w.stamp[r] = step
+            if v.abs() < NOTHING { small = true }
+        }
+        if small {
+            let keep = x.begin
+            for e in x.begin..x.begin + x.num {
+                let r = w.ci[e]
+                let v = w.cv[e]
+                if v.abs() < NOTHING && w.lines[r].step == k {
+                    let y = w.lines[r]
+                    y.num -= 1
+                    let at = seek(w.ri, y.begin, c)
+                    w.ri[at] = w.ri[y.begin + y.num]
+                    w.lines[r] = y
+                } else {
+                    w.ci[keep] = r
+                    w.cv[keep] = v
+                    keep += 1
+                }
+            }
+            x.num = keep - x.begin
+        }
+        for e in 0..li.len() {
+            let r = li[e].i
+            if w.stamp[r] == step { continue }
+            w.ci[x.begin + x.num] = r
+            w.cv[x.begin + x.num] = - u * lv[e]
+            x.num += 1
+            let y = w.lines[r]
+            w.ri[y.begin + y.num] = c
+            w.lines[r].num = y.num + 1
+        }
+    }
+    w.cols[c] = x
+    if x.num != before {
+        w.by_col.unlink(c, before)
+        w.by_col.link(c, x.num)
+    }
+}

@@ -1,0 +1,207 @@
+namespace nodelp
+
+/// What the primal simplex is after.
+@derive(Copy)
+pub enum Goal {
+    /// No dual value of the wrong sign beyond the tolerance.
+    Signs
+    /// Dual values of the wrong sign may together cost the bound `room`, and each is at most five times `tolerance`
+    /// in the units of the LP, or `endless` if its variable has no bound on that side.
+    Cost { room: f64, tolerance: f64, endless: f64 }
+}
+
+/// What the dual value of `j` costs if it has the wrong sign, or zero.
+priv fn Kernel.cost_of(k: Kernel, goal: Goal, j: Var) -> f64 {
+    let s = k.side.at(j)
+    let v = if s == .Free { k.d.at(j).abs() } else { - k.d.at(j) * s.sign() }
+    let .Cost { room, tolerance, endless } = goal else { return if v > k.dual_tolerance { v } else { 0.0 } }
+    if !(v > 0.0) { return 0.0 }
+    let range = k.bounds.up.at(j) - k.bounds.lo.at(j)
+    let unit = k.lp.unscale.at(j).abs()
+    if range < INF {
+        let over = v / (5.0 * tolerance * unit)
+        return larger(if over > 1.0 { 2.0 * room * over } else { 0.0 }, v * range)
+    }
+    let column = j.at() < k.lp.n
+    let over = v / ((if column { endless } else { 0.5 * tolerance }) * unit)
+    let size = larger(1.0, k.x.at(j).abs())
+    if !column {
+        let i = j.at() - k.lp.n
+        for e in k.rows.start[i]..k.rows.start[i + 1] {
+            let c = k.rows.col[e]
+            let width = k.bounds.up.at(c) - k.bounds.lo.at(c)
+            let a = k.rows.val[e].abs()
+            let most = if width < INF { 5.0 * tolerance } else { endless }
+            size += a * (if width < INF { width } else { 1.0 })
+            over = larger(over, v * a / (most * k.lp.unscale.at(c)))
+        }
+    }
+    larger(if over > 1.0 { 2.0 * room * over } else { 0.0 }, v * size)
+}
+
+/// Removes cost shifts from an optimal basis. Returns true if it is optimal for the true costs, and false if the
+/// dual simplex has to go on.
+pub fn Kernel.primal(mut k: Kernel, goal: Goal, limit: u64) -> bool needs { Work, Halt } fails { Lost } {
+    k.keep()
+    k.c.copy_from(k.lp.cost)
+    k.perturbed = false
+    k.shifted = 0.0
+    k.compute_duals(goal is .Cost { .. })
+    for it in 0..limit {
+        if Halt.stopped() { return false } // solve() ends then
+        let enters: Option<Var> = .None
+        let best = 0.0
+        let all = 0.0
+        for j in k.rows.active {
+            let v = k.cost_of(goal, j)
+            all += v
+            if v > best {
+                best = v
+                enters = .Some(j)
+            }
+        }
+        for i in k.lp.n..k.lp.total {
+            let j = var(i)
+            if k.is_basic(j) || k.side.at(j) == .Fixed { continue }
+            let v = k.cost_of(goal, j)
+            all += v
+            if v > best {
+                best = v
+                enters = .Some(j)
+            }
+        }
+        let cheap = match goal { .Cost { room, .. } => all <= room, .Signs => false }
+        let q = match enters { .Some(j) if !cheap => j, _ => {
+            k.objective = k.true_bound()
+            return true
+        } }
+        if k.inv.updates.at.len() >= k.max_updates {
+            k.refresh_in_place()?
+            continue
+        }
+        let dir = if k.d.at(q) < 0.0 { 1.0 } else { -1.0 }
+        let col = k.desk.open()
+        add_column(k.lp, k.home, mut col, q, 1.0)
+        ftran(k.inv, mut k.tools, k.lp.cap, mut col, mut k.habits.column)
+        k.inv.slacks.subtract(k.lp.plain_sums, mut col)
+        pack(mut col)
+        let block = k.blocking(col, dir)
+        let range = k.bounds.up.at(q) - k.bounds.lo.at(q)
+        let step = match block { .Some(b) => b.step, .None => INF }
+        if step == INF && !(range < INF) { // a ray, even if it meets a row
+            k.desk.wipe(move col)
+            fail Lost { why: .Unbounded }
+        }
+        if step >= range { // bound to bound
+            for e in 0..col.nz {
+                let p = col.ix[e]
+                k.places.value.put(p, k.places.value.at(p) - dir * range * value_at(col, e))
+                k.places.check(p)
+            }
+            let s = k.side.at(q)
+            k.x.put(q, if s == .AtLower { k.bounds.up.at(q) } else { k.bounds.lo.at(q) })
+            k.side.put(q, s.opposite())
+            k.desk.wipe(move col)
+            continue
+        }
+        let b = block ?? Block { p: k.lp.nowhere(), alpha: 1.0, step: 0.0, low: false }
+        let rho = k.desk.open()
+        let weight = btran(k.inv, mut k.tools, k.rows, k.place, k.lp.cap, b.p, mut rho, mut k.habits.row)
+        k.row.price(k.lp, k.rows, k.inv, k.place, rho)
+        let dual_step = k.d.at(q) / b.alpha
+        k.move_duals(dual_step)
+        k.d.put(q, 0.0)
+        k.d.put(k.places.basic.at(b.p), - dual_step)
+        let bound = if b.low { k.places.lower.at(b.p) } else { k.places.upper.at(b.p) }
+        k.pivot(Pivot { r: b.p, q, alpha: b.alpha, by: dir * step, weight, bound, at_lower: b.low }, move col, move rho)
+        k.pivots += 1
+        if k.places.worst() is .Some(_) {
+            for i in 0..k.lp.total {
+                if k.is_basic(var(i)) { continue }
+                let x = k.settle(var(i))
+                k.x.put(var(i), x)
+            }
+            k.compute_primal()
+            return false
+        }
+    }
+    fail Lost { why: .NoCleanEnd }
+}
+
+/// The basic variable that stops a primal step: where, its entry, the step, and at which bound.
+@derive(Copy)
+priv struct Block { p: Pos, alpha: f64, step: f64, low: bool }
+
+/// Two passes with the feasibility tolerance.
+priv fn Kernel.blocking(k: Kernel, col: nodelp.desk.Loaded, dir: f64) -> Option<Block> {
+    let most = INF
+    for e in 0..col.nz {
+        let p = col.ix[e]
+        let rate = - dir * value_at(col, e)
+        if rate > 1.0e-9 {
+            most = smaller(most, (k.places.upper.at(p) - k.places.value.at(p) + k.places.tolerance.at(p)) / rate)
+        } else if rate < -1.0e-9 {
+            most = smaller(most, (k.places.lower.at(p) - k.places.value.at(p) - k.places.tolerance.at(p)) / rate)
+        }
+    }
+    let best = 0.0
+    let block: Option<Block> = .None
+    for e in 0..col.nz {
+        let p = col.ix[e]
+        let v = value_at(col, e)
+        let rate = - dir * v
+        if rate.abs() <= 1.0e-9 { continue }
+        let s = ((if rate > 0.0 { k.places.upper.at(p) } else { k.places.lower.at(p) }) - k.places.value.at(p)) / rate
+        if s <= most && rate.abs() > best {
+            best = rate.abs()
+            block = .Some(Block { p, alpha: v, step: larger(0.0, s), low: rate < 0.0 })
+        }
+    }
+    block
+}
+
+/// Goes on from an optimal basis until the dual values of the wrong sign cost the bound no more than `goal` allows.
+pub fn Kernel.sharpen(mut k: Kernel, goal: Goal, most: u64) -> End needs { Work, Halt } fails { Lost } {
+    let end = k.pivots + most
+    k.refresh_in_place()?
+    k.refine_primal()
+    for round in 0..4u64 {
+        let before = k.pivots
+        if k.pivots >= end { return .IterationLimit }
+        let dual = k.places.worst() is .Some(_)
+        if !dual {
+            // Without an answer the first one stands
+            dual = !(k.primal(goal, end - k.pivots) catch { Lost { .. } => return .IterationLimit })
+            if !dual {
+                if k.pivots == before { break } // the values are fresh
+                k.compute_primal()
+                k.refine_primal()
+                dual = k.places.worst() is .Some(_)
+            }
+        }
+        if dual {
+            let left = if end > k.pivots { end - k.pivots } else { 1 }
+            let how = k.solve(left) catch { Lost { .. } => return .IterationLimit }
+            if how != .Optimal { return how }
+            k.compute_primal()
+            k.refine_primal()
+        }
+    }
+    k.output(.None)
+    if k.is_finite() { .Optimal } else { .IterationLimit }
+}
+
+/// The same for a cutoff: on with a small tolerance to the end of the LP, since duals that reach the cutoff didn't
+/// prove it.
+pub fn Kernel.sharpen_dual(mut k: Kernel, tolerance: f64, most: u64) -> End needs { Work, Halt } fails { Lost } {
+    let usual = k.dual_tolerance
+    let limit = k.cutoff
+    k.dual_tolerance = tolerance
+    k.cutoff = INF
+    let fresh = try k.refresh()
+    let end: Result<End, Lost> = if fresh is .Ok(_) { try k.solve(most) } else { .Ok(.IterationLimit) }
+    k.dual_tolerance = usual
+    k.cutoff = limit
+    fresh?
+    match end { .Ok(e) => e, .Err(_) => .IterationLimit }
+}

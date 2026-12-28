@@ -1,0 +1,195 @@
+namespace nodelp
+
+/// A column before its bounds change.
+@derive(Copy)
+priv struct Change { j: Var, side: Side, x: f64, d: f64, lower: f64, upper: f64 }
+
+/// The state of a basis. Bounds follow from the changes since, and the seated slacks from the factor.
+priv struct Saved {
+    place: Table<Var, Pos>
+    basic: Vec<Var>
+    side: Table<Var, Side>
+    x: Table<Var, f64>
+    d: Table<Var, f64>
+    /// Of the active positions, then of the slack rows.
+    weight: Vec<f64>
+}
+
+priv struct Snap {
+    serial: u64
+    version: u64
+    updates: u64
+    active: u64
+    feasible: bool
+    objective: f64
+    habits: Habits
+    is_basic: Vec<bool>
+    /// A new snapshot is only a mark. The state is copied when it is about to change.
+    saved: Option<Saved>
+    changes: Vec<Change>
+}
+priv struct Stored { version: u64, inv: Inverse }
+
+/// Snapshots of the search path, with the factors that they need.
+pub struct History {
+    pub max: u64
+    priv snaps: Vec<Snap>
+    priv store: Vec<Stored>
+    priv version: u64
+    priv versions: u64
+    priv serials: u64
+}
+
+/// Names a snapshot. It goes stale when the kernel returns to an earlier one, and is refused then.
+@derive(Copy, Eq, Show)
+pub struct Mark2 { priv at: u64, priv serial: u64 }
+
+/// How to return: with the same bits whatever was solved since, or faster, with the order that the last LP has left.
+@derive(Copy, Eq)
+pub enum Return { Exact, Quick }
+
+pub fn History.new(max: u64) -> History { History { max, snaps: [], store: [], version: 0, versions: 0, serials: 0 } }
+pub fn History.continue_from(mut h: History, old: History) {
+    h.versions = old.versions
+    h.serials = old.serials
+}
+pub fn History.len(h: History) -> u64 { h.snaps.len() }
+
+/// A factor gives way to a new one, and is kept if the last snapshot needs it.
+pub fn History.new_factor(mut h: History, move old: Inverse) {
+    let num = h.snaps.len()
+    if num > 0 && h.snaps[num - 1].version == h.version { h.store.push(Stored { version: h.version, inv: move old }) }
+    h.versions += 1
+    h.version = h.versions
+}
+priv fn History.keep_first(mut h: History, num: u64) {
+    h.snaps.truncate(num)
+    while h.store.len() > 0 && (num == 0 || h.store[h.store.len() - 1].version > h.snaps[num - 1].version) { h.store.truncate(h.store.len() - 1) }
+}
+
+/// Marks the state in force, whose basis is `is_basic`.
+pub fn Kernel.snapshot(mut k: Kernel, move is_basic: Vec<bool>) -> Mark2 {
+    while k.history.snaps.len() >= k.history.max {
+        let _ = k.history.snaps.try_remove(0)
+        while k.history.store.len() > 0 && k.history.snaps.len() > 0 && k.history.store[0].version < k.history.snaps[0].version { let _ = k.history.store.try_remove(0) }
+    }
+    k.history.serials += 1
+    for q in 0..k.inv.active { k.x.put(k.places.basic.at(pos(q)), k.places.value.at(pos(q))) }
+    for q in 0..k.lp.m {
+        let i = row(q)
+        if k.is_seated(i) { k.x.put(k.lp.slack(i), k.places.value.at(k.lp.home(i))) }
+    }
+    let s = Snap { serial: k.history.serials, version: k.history.version, updates: k.inv.updates.at.len(), active: k.inv.active, feasible: !k.places.any_missed(),
+        objective: k.objective, habits: k.habits, is_basic: move is_basic, saved: .None, changes: [] }
+    k.history.snaps.push(move s)
+    Mark2 { at: k.history.snaps.len() - 1, serial: k.history.serials }
+}
+
+/// The last snapshot of a basis.
+pub fn Kernel.find(k: Kernel, is_basic: Vec<bool>) -> Option<Mark2> {
+    let q = k.history.snaps.len()
+    while q > 0 {
+        q -= 1
+        if k.history.snaps[q].is_basic == is_basic { return .Some(Mark2 { at: q, serial: k.history.snaps[q].serial }) }
+    }
+    .None
+}
+
+/// Copies the state for the last snapshot. Whatever changes the basis, the duals or the weights calls this first.
+pub fn Kernel.keep(mut k: Kernel) {
+    let num = k.history.snaps.len()
+    if num == 0 || k.history.snaps[num - 1].saved is .Some(_) { return }
+    let basic: Vec<Var> = Vec.with_capacity(k.inv.active)
+    let weight: Vec<f64> = Vec.with_capacity(k.inv.active + k.lp.m)
+    for q in 0..k.inv.active {
+        basic.push(k.places.basic.at(pos(q)))
+        weight.push(k.places.weight.at(pos(q)))
+    }
+    for i in 0..k.lp.m { weight.push(k.places.weight.at(k.lp.home(row(i)))) }
+    let s = Saved { place: k.place.clone(), basic: move basic, side: k.side.clone(), x: k.x.clone(), d: k.d.clone(), weight: move weight }
+    let e = k.history.snaps[num - 1].changes.len()
+    while e > 0 {
+        e -= 1
+        let c = k.history.snaps[num - 1].changes[e]
+        s.side.put(c.j, c.side)
+        s.x.put(c.j, c.x)
+        s.d.put(c.j, c.d)
+    }
+    k.history.snaps[num - 1].saved = .Some(move s)
+}
+pub fn Kernel.log_bounds(mut k: Kernel, j: Var) {
+    let num = k.history.snaps.len()
+    if num == 0 { return }
+    let c = Change { j, side: k.side.at(j), x: k.x.at(j), d: k.d.at(j), lower: k.bounds.lower[j.i], upper: k.bounds.upper[j.i] }
+    k.history.snaps[num - 1].changes.push(c)
+}
+/// The next solve starts somewhere else than the last ones did.
+pub fn Kernel.forget_order(mut k: Kernel) { k.rows.unsort() }
+
+/// Goes back to a snapshot. Those after it are gone.
+pub fn Kernel.restore(mut k: Kernel, to: Mark2, how: Return) fails { Lost } {
+    let num = k.history.snaps.len()
+    if to.at >= num || k.history.snaps[to.at].serial != to.serial { fail Lost { why: .NotKept } }
+    if to.at + 1 == num { k.keep() }
+    let taken = std.mem.replace(mut k.history.snaps[to.at].saved, .None)
+    let .Some(s) = move taken else { fail Lost { why: .NotKept } }
+    let q = num
+    while q > to.at {
+        q -= 1
+        while k.history.snaps[q].changes.try_pop() is .Some(c) { k.put_bounds(c.j, c.lower, c.upper) }
+    }
+    k.history.keep_first(to.at + 1)
+    let version = k.history.snaps[to.at].version
+    let updates = k.history.snaps[to.at].updates
+    if version != k.history.version {
+        k.tools.forget(k.inv, 0)
+        // the newest stored factor is this snapshot's
+        let .Some(f) = k.history.store.try_pop() else { fail Lost { why: .NotKept } }
+        k.inv = move f.inv
+        k.history.version = version
+        for i in 0..k.lp.m { k.home.put(row(i), k.lp.home(row(i))) }
+        for p in 0..k.inv.active { k.home.put(k.inv.row_of.at(pos(p)), pos(p)) }
+        k.inv.rewind(mut k.tools, k.lp, mut k.home, updates, how == .Exact)
+        k.tools.recall(k.inv)
+    } else {
+        k.inv.rewind(mut k.tools, k.lp, mut k.home, updates, how == .Exact)
+    }
+    if k.inv.active != k.history.snaps[to.at].active { fail Lost { why: .NotKept } }
+    k.true_costs()
+    k.place.copy_from(s.place)
+    k.side.copy_from(s.side)
+    k.x.copy_from(s.x)
+    k.d.copy_from(s.d)
+    k.objective = k.history.snaps[to.at].objective
+    let active = k.inv.active
+    k.places.forget_misses()
+    for q in 0..active {
+        let v = s.basic[q]
+        k.seat(pos(q), v)
+        k.places.weight.put(pos(q), s.weight[q])
+        k.places.value.put(pos(q), k.x.at(v))
+        k.places.miss.put(pos(q), 0.0)
+    }
+    for q in 0..k.lp.m {
+        let i = row(q)
+        let p = k.lp.home(i)
+        k.places.weight.put(p, s.weight[active + q])
+        k.places.value.put(p, k.x.at(k.lp.slack(i)))
+        k.places.miss.put(p, 0.0)
+        k.places.basic.put(p, k.lp.slack(i))
+    }
+    if !k.history.snaps[to.at].feasible {
+        for q in 0..active { k.places.check(pos(q)) }
+        for q in 0..k.lp.m { if k.is_seated(row(q)) { k.places.check(k.lp.home(row(q))) } }
+    }
+    k.history.snaps[to.at].saved = .Some(move s)
+    if how == .Exact {
+        let nowhere = k.lp.nowhere()
+        let place = k.place
+        let side = k.side
+        k.rows.put_in_order(k.lp, to.serial) { j => place.at(j) == nowhere && side.at(j) != .Fixed }
+        k.habits = k.history.snaps[to.at].habits
+    } else {
+        for q in 0..k.lp.n { k.sync_active(var(q)) }
+    }
+}

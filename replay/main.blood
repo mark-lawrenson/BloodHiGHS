@@ -1,0 +1,298 @@
+/// Replays recorded node LP requests with the steps of NodeLpHook::solve but without its certificate, and
+/// prints the digests that the C++ driver prints. `replay FILE` or `replay FILE PASSES` to time it.
+namespace replay
+
+struct Request {
+    flags: u32
+    limit: u32
+    cutoff: f64
+    basis: Vec<(u32, nodelp.Status)>
+    bounds: Vec<(u32, f64, f64)>
+}
+enum Record {
+    Setup { id: u32, options: nodelp.Options }
+    Load { id: u32, model: nodelp.Model }
+    Solve { id: u32, request: Request }
+}
+struct Truncated { at: u64 }
+
+struct Reader { bytes: Vec<u8>, at: u64 }
+fn Reader.u32(mut r: Reader) -> u32 fails { Truncated } {
+    if r.at + 4 > r.bytes.len() { fail Truncated { at: r.at } }
+    r.at += 4
+    std.bytes.load_u32_le(r.bytes, r.at - 4)
+}
+fn Reader.f64(mut r: Reader) -> f64 fails { Truncated } {
+    if r.at + 8 > r.bytes.len() { fail Truncated { at: r.at } }
+    r.at += 8
+    std.f64.from_bits(std.bytes.load_u64_le(r.bytes, r.at - 8))
+}
+fn Reader.f64s(mut r: Reader, n: u64) -> Vec<f64> fails { Truncated } {
+    let v: Vec<f64> = Vec.with_capacity(n)
+    for k in 0..n { v.push(r.f64()?) }
+    move v
+}
+fn Reader.u32s(mut r: Reader, n: u64) -> Vec<u32> fails { Truncated } {
+    let v: Vec<u32> = Vec.with_capacity(n)
+    for k in 0..n { v.push(r.u32()?) }
+    move v
+}
+fn Reader.model(mut r: Reader) -> nodelp.Model fails { Truncated } {
+    let n = r.u32()?.to_u64()
+    let m = r.u32()?.to_u64()
+    let nz = r.u32()?.to_u64()
+    let offset = r.f64()?
+    let start = r.u32s(n + 1)?
+    let index: Vec<nodelp.Row> = Vec.with_capacity(nz)
+    for k in 0..nz { index.push(nodelp.Row { i: r.u32()? }) }
+    let value = r.f64s(nz)?
+    let cost = r.f64s(n)?
+    let lower = r.f64s(n)?
+    let upper = r.f64s(n)?
+    let row_lower = r.f64s(m)?
+    let row_upper = r.f64s(m)?
+    nodelp.Model { n, m, start: move start, index: move index, value: move value, cost: move cost, lower: move lower, upper: move upper,
+        row_lower: move row_lower, row_upper: move row_upper, offset }
+}
+fn Reader.request(mut r: Reader) -> Request fails { Truncated } {
+    let flags = r.u32()?
+    let limit = r.u32()?
+    let cutoff = r.f64()?
+    let basis: Vec<(u32, nodelp.Status)> = []
+    for k in 0..r.u32()? {
+        let j = r.u32()?
+        basis.push((j, match r.u32()? { 1 => nodelp.Status.Basic, 2 => nodelp.Status.Upper, 3 => nodelp.Status.Zero, _ => nodelp.Status.Lower }))
+    }
+    let bounds: Vec<(u32, f64, f64)> = []
+    for k in 0..r.u32()? {
+        let j = r.u32()?
+        let _ = r.u32()?
+        let l = r.f64()?
+        let u = r.f64()?
+        bounds.push((j, l, u))
+    }
+    Request { flags, limit, cutoff, basis: move basis, bounds: move bounds }
+}
+fn parse(move bytes: Vec<u8>) -> Vec<Record> fails { Truncated } {
+    let r = Reader { bytes: move bytes, at: 0 }
+    let all: Vec<Record> = []
+    while r.at < r.bytes.len() {
+        let tag = r.u32()?
+        let id = r.u32()?
+        if tag == 1 {
+            let model = r.model()?
+            all.push(Record.Load { id, model: move model })
+        } else if tag == 2 {
+            let request = r.request()?
+            all.push(Record.Solve { id, request: move request })
+        } else {
+            let max_updates = r.u32()?.to_u64()
+            let max_snapshots = r.u32()?.to_u64()
+            all.push(Record.Setup { id, options: nodelp.Options { max_updates, max_snapshots } })
+        }
+    }
+    move all
+}
+
+@overflow(wrap)
+fn mix(mut h: u64, w: u64) {
+    h = (h ^ w) * 0xD6E8FEB86659FD93
+    h = h ^ (h >> 32)
+}
+
+/// One LP relaxation of the search, as NodeLpHook sees it.
+struct Hook {
+    options: nodelp.Options
+    model: nodelp.Model
+    kernel: nodelp.Kernel
+    status: std.Vec<nodelp.Status>
+    lower: Vec<f64>
+    upper: Vec<f64>
+    /// The basis the kernel stands at, if a solve has left it at one.
+    now: Option<Vec<bool>>
+    stale: bool
+}
+
+fn Hook.new(options: nodelp.Options, move model: nodelp.Model) -> Hook {
+    let kernel = nodelp.Kernel.new(model, options)
+    let status = Vec.filled(model.n + model.m, nodelp.Status.Lower)
+    let lower = model.lower.clone()
+    let upper = model.upper.clone()
+    Hook { options, model: move model, kernel: move kernel, status: move status, lower: move lower, upper: move upper, now: .None, stale: false }
+}
+fn Hook.set(mut h: Hook, move model: nodelp.Model) {
+    h.status = Vec.filled(model.n + model.m, nodelp.Status.Lower)
+    h.lower = model.lower.clone()
+    h.upper = model.upper.clone()
+    h.model = move model
+    h.stale = true
+}
+
+fn Hook.start(mut h: Hook, is_basic: Vec<bool>, fixed: bool) needs { nodelp.Work, nodelp.Halt } fails { nodelp.Lost } {
+    if !fixed {
+        h.kernel.forget_order()
+        if h.now is .Some(now) && now == is_basic {
+            h.kernel.set_bounds(h.lower, h.upper)
+            return
+        }
+    }
+    let how = if fixed { nodelp.Return.Exact } else { nodelp.Return.Quick }
+    if h.kernel.find(is_basic) is .Some(mark) {
+        h.kernel.restore(mark, how)?
+        h.kernel.set_bounds(h.lower, h.upper)
+        return
+    }
+    let status: nodelp.Table<nodelp.Var, nodelp.Status> = nodelp.Table.of(h.status.clone())
+    h.kernel.cold(status, h.lower, h.upper, 10000)?
+    let mark = h.kernel.snapshot(is_basic.clone())
+    if fixed { h.kernel.restore(mark, .Exact)? }
+}
+
+fn Hook.try_solve(mut h: Hook, r: Request) -> nodelp.End needs { nodelp.Work, nodelp.Halt } fails { nodelp.Lost } {
+    let is_basic = [s == .Basic for s in h.status]
+    h.kernel.cutoff = r.cutoff
+    h.start(is_basic, r.flags & 2 != 0)?
+    h.now = .None
+    let end = h.kernel.solve(if r.limit < 10000 { r.limit.to_u64() } else { 10000 })?
+    if r.flags & 8 != 0 {
+        if end == .Optimal {
+            let room = 2.5e-7 * nodelp.larger(1.0, 1.0e-3 * h.kernel.objective.abs())
+            end = h.kernel.sharpen(.Cost { room, tolerance: 1.0e-7, endless: 1.0e-12 }, 500)?
+        } else if end == .Cutoff {
+            end = h.kernel.sharpen_dual(1.0e-11, 500)?
+        }
+    }
+    if r.flags & 16 != 0 { h.kernel.refresh()? }
+    end
+}
+
+fn Hook.solve(mut h: Hook, r: Request) -> Option<nodelp.End> needs { nodelp.Work, nodelp.Halt } {
+    for (j, s) in r.basis { h.status[j] = s }
+    for (j, l, u) in r.bounds {
+        h.lower[j] = l
+        h.upper[j] = u
+    }
+    if h.stale {
+        h.kernel.reload(h.model)
+        h.stale = false
+        h.now = .None
+    }
+    let end = try { h.try_solve(r)? } catch { nodelp.Lost { .. } => {
+        h.stale = true
+        return .None
+    } }
+    let status = h.kernel.status()
+    let now = [s == .Basic for s in status.all()]
+    if end == .Optimal && r.flags & 1 == 0 { let _ = h.kernel.snapshot(now.clone()) }
+    h.now = .Some(move now)
+    .Some(end)
+}
+
+fn code(e: Option<nodelp.End>) -> u64 {
+    match e { .Some(end) => match end { .Optimal => 0, .Infeasible => 1, .Cutoff => 2, .IterationLimit => 4, .Stopped => 5 }, .None => 3 }
+}
+
+/// What a solve has found, and all that the next one starts from.
+fn digest(k: nodelp.Kernel, end: nodelp.End) -> (u64, u64) {
+    let a: u64 = 0x9E3779B97F4A7C15
+    let b: u64 = 0x9E3779B97F4A7C15
+    if end == .Infeasible {
+        for x in k.answer.ray.all() { mix(mut a, x.to_bits()) }
+        mix(mut a, k.answer.ray_unit.to_bits())
+    } else {
+        for x in k.answer.value.all() { mix(mut a, x.to_bits()) }
+        for j in k.lp.n..k.lp.total { mix(mut a, k.answer.dual.at(nodelp.var(j)).to_bits()) }
+    }
+    let status = k.status()
+    for s in status.all() { mix(mut a, s.code()) }
+    for q in 0..k.lp.total {
+        let j = nodelp.var(q)
+        if k.is_basic(j) {
+            mix(mut b, k.place.at(j).at() + 16)
+        } else {
+            mix(mut b, match k.side.at(j) { .AtUpper => 0, .Fixed => 1, .AtLower => 2, .Free => 3 })
+            mix(mut b, k.x.at(j).to_bits())
+            mix(mut b, k.d.at(j).to_bits())
+        }
+    }
+    for q in 0..k.inv.active {
+        let p = nodelp.pos(q)
+        mix(mut b, k.places.basic.at(p).at())
+        mix(mut b, k.places.value.at(p).to_bits())
+        mix(mut b, k.places.weight.at(p).to_bits())
+    }
+    for q in 0..k.lp.m {
+        let p = k.lp.home(nodelp.row(q))
+        if k.home.at(nodelp.row(q)) != p { continue }
+        mix(mut b, k.places.value.at(p).to_bits())
+        mix(mut b, k.places.weight.at(p).to_bits())
+    }
+    (a, b)
+}
+
+fn run(all: Vec<Record>, total: std.sync.Atomic<u64>, quiet: bool) -> u64 needs { nodelp.Work, nodelp.Halt, std.sys.Stdio } fails { std.sys.IoError } {
+    let options: Map<u32, nodelp.Options> = Map.new()
+    let at: Map<u32, u64> = Map.new()
+    let hooks: Vec<Hook> = []
+    let line: u64 = 0
+    let pivots: u64 = 0
+    let out: str = ""
+    for one in all {
+        match one {
+            .Setup { id, options: o } => { options.insert(id, o) }
+            .Load { id, model } => {
+                if at.lookup(id) is .Some(q) {
+                    hooks[q].set(model.clone())
+                } else {
+                    at.insert(id, hooks.len())
+                    let o = options.lookup(id) ?? nodelp.Options { max_updates: 48, max_snapshots: 40 }
+                    hooks.push(Hook.new(o, model.clone()))
+                }
+            }
+            .Solve { id, request } => {
+                let q = at.lookup(id) ?? 0
+                let before = hooks[q].kernel.pivots
+                let end = hooks[q].solve(request)
+                let its = hooks[q].kernel.pivots - before
+                pivots += its
+                if quiet { continue }
+                let work = total.load(.Relaxed)
+                let head = "$line hook $id status ${code(end)} its $its"
+                line += 1
+                if end is .Some(e) {
+                    let (a, b) = digest(hooks[q].kernel, e)
+                    out.push("$head z ${hooks[q].kernel.objective.to_bits()} answer $a state $b work $work nup ${hooks[q].kernel.inv.updates.at.len()} na ${hooks[q].kernel.inv.active}\n")
+                } else {
+                    out.push("$head z 0 answer 11400714819323198485 state 11400714819323198485 work $work nup 0 na 0\n")
+                }
+                if out.len() > 60000 {
+                    std.sys.Stdio.write_out(out)?
+                    out = ""
+                }
+            }
+        }
+    }
+    std.sys.Stdio.write_out(out)?
+    pivots
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, Truncated } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let all = parse(std.sys.Fs.read(args[0])?)?
+        let passes = if args.len() > 1 { std.num.parse_u64(args[1]) ?? 0 } else { 0 }
+        let total: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+        provide { nodelp.Work.Total(total), nodelp.Halt.Never } {
+            if passes == 0 {
+                let _ = run(all, total, false)?
+            }
+            for pass in 0..passes {
+                let t0 = std.perf.now_ns()
+                let its = run(all, total, true)?
+                let ns = std.perf.now_ns() - t0
+                std.sys.Stdio.write_out("pass $pass ns $ns its $its\n")?
+            }
+        }
+    }
+    0
+}

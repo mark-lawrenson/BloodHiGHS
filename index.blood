@@ -1,0 +1,94 @@
+namespace nodelp
+
+/// What a table can be read by. Rows, variables and positions are all small integers, and mixing them up
+/// is the classic mistake in simplex code, so each is a type of its own.
+pub trait Key {
+    fn at(k: Self) -> u64;
+}
+
+/// A column of the LP (below `n`), or the slack of a row (`n` + row).
+@derive(Copy, Eq, Show)
+pub struct Var { pub i: u32 }
+
+/// A row of the LP.
+@derive(Copy, Eq, Show)
+pub struct Row { pub i: u32 }
+
+/// A place in the basis. The first ones hold the active basic variables. From `cap` on they are the rows
+/// whose own slack is basic. `cap` - 1 always holds zero and means "not basic".
+@derive(Copy, Eq, Show)
+pub struct Pos { pub i: u32 }
+
+impl Key for Var {
+    @inline(always)
+    fn at(k: Var) -> u64 { k.i.to_u64() }
+}
+impl Key for Row {
+    @inline(always)
+    fn at(k: Row) -> u64 { k.i.to_u64() }
+}
+impl Key for Pos {
+    @inline(always)
+    fn at(k: Pos) -> u64 { k.i.to_u64() }
+}
+
+@inline(always)
+pub fn var(j: u64) -> Var { Var { i: j.to_u32() } }
+@inline(always)
+pub fn row(i: u64) -> Row { Row { i: i.to_u32() } }
+@inline(always)
+pub fn pos(p: u64) -> Pos { Pos { i: p.to_u32() } }
+
+/// Values by one kind of index, and by no other.
+pub struct Table<K, T> { priv v: Vec<T> }
+
+pub fn Table.filled<K: Key, T: std.Copy>(n: u64, move x: T) -> Table<K, T> { Table { v: Vec.filled<T>(n, move x) } }
+pub fn Table.of<K: Key, T: std.Copy>(move v: Vec<T>) -> Table<K, T> { Table { v: move v } }
+@inline(always)
+pub fn Table.at<K: Key, T: std.Copy>(t: Table<K, T>, k: K) -> T { t.v[k.at()] }
+@inline(always)
+pub fn Table.put<K: Key, T: std.Copy>(mut t: Table<K, T>, k: K, x: T) { t.v[k.at()] = x }
+@inline(always)
+pub fn Table.len<K: Key, T: std.Copy>(t: Table<K, T>) -> u64 { t.v.len() }
+/// The plain values, for a loop that goes through all of them.
+@inline(always)
+pub fn Table.all<K: Key, T: std.Copy>(t: Table<K, T>) -> [T] { t.v.view_of() }
+@inline(always)
+pub fn Table.all_mut<K: Key, T: std.Copy>(mut t: Table<K, T>) -> [T] { t.v.view_of_mut() }
+pub fn Table.fill<K: Key, T: std.Copy>(mut t: Table<K, T>, x: T) {
+    for k in 0..t.v.len() { t.v[k] = x }
+}
+/// Takes over the values of a table of the same size, in the same memory.
+pub fn Table.copy_from<K: Key, T: std.Copy>(mut t: Table<K, T>, from: Table<K, T>) {
+    t.v.clear()
+    t.v.append_copy(from.v)
+}
+
+pub const INF: f64 = std.f64.INFINITY
+/// A value no larger is dropped.
+pub const TINY: f64 = 1.0e-14
+/// Stands for a zero whose place is already listed.
+pub const MARK: f64 = 1.0e-50
+
+/// The larger and the smaller of two numbers, and the first if they are equal or one is NaN.
+@inline(always)
+pub fn larger(a: f64, b: f64) -> f64 { if a < b { b } else { a } }
+@inline(always)
+pub fn smaller(a: f64, b: f64) -> f64 { if b < a { b } else { a } }
+@inline(always)
+pub fn marked(t: f64) -> f64 { if t == 0.0 { MARK } else { t } }
+
+@inline(always)
+pub fn set_bit(mut b: [u64], p: Pos) {
+    let w = p.at()
+    b[w >> 6] = b[w >> 6] | (1 << (w & 63))
+}
+
+/// Makes room for `n` values. What was there stays.
+pub fn grow<T: std.Copy>(mut v: Vec<T>, n: u64, x: T) {
+    if v.len() < n {
+        let want = n + n / 2 + 16
+        v.reserve(want - v.len())
+        while v.len() < want { v.push(x.clone()) }
+    }
+}

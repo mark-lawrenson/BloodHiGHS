@@ -1,0 +1,369 @@
+namespace nodelp
+
+/// Where a nonbasic variable rests. Basic variables are `.Fixed`.
+@derive(Copy, Eq, Show)
+pub enum Side { AtUpper, Fixed, AtLower, Free }
+
+/// The way its value can go: 1 up, -1 down, 0 nowhere. A free one counts as at its lower bound.
+@inline(always)
+pub fn Side.sign(s: Side) -> f64 {
+    match s { .AtUpper => -1.0, .Fixed => 0.0, .AtLower => 1.0, .Free => 1.0 }
+}
+@inline(always)
+pub fn Side.opposite(s: Side) -> Side {
+    match s { .AtUpper => .AtLower, .AtLower => .AtUpper, _ => s }
+}
+
+/// What the search calls the status of a variable. A row's is that of its activity.
+@derive(Copy, Eq, Show)
+pub enum Status { Lower, Basic, Upper, Zero }
+@inline(always)
+pub fn Status.code(s: Status) -> u64 { match s { .Lower => 0, .Basic => 1, .Upper => 2, .Zero => 3 } }
+
+/// The basic variables by position: values, bounds, weights and how far each is outside.
+pub struct Places {
+    pub basic: Table<Pos, Var>
+    pub value: Table<Pos, f64>
+    pub lower: Table<Pos, f64>
+    pub upper: Table<Pos, f64>
+    pub weight: Table<Pos, f64>
+    /// Squared distance to the bounds, or zero within the tolerance.
+    pub miss: Table<Pos, f64>
+    pub tolerance: Table<Pos, f64>
+    pub least: Table<Pos, f64>
+    /// Every position that misses its bounds, and some that did.
+    priv list: Vec<Pos>
+    priv num: u64
+    priv listed: Table<Pos, bool>
+}
+
+pub fn Places.new(size: u64) -> Places {
+    Places { basic: Table.filled(size, Var { i: 0 }), value: Table.filled<Pos, f64>(size, 0.0), lower: Table.filled<Pos, f64>(size, 0.0), upper: Table.filled<Pos, f64>(size, 0.0),
+        weight: Table.filled<Pos, f64>(size, 1.0), miss: Table.filled<Pos, f64>(size, 0.0), tolerance: Table.filled<Pos, f64>(size, 1.0e-6), least: Table.filled<Pos, f64>(size, 1.0),
+        list: Vec.filled(size + 1, Pos { i: 0 }), num: 0, listed: Table.filled<Pos, bool>(size, false) }
+}
+@inline(always)
+pub fn Places.any_missed(b: Places) -> bool { b.num > 0 }
+
+/// Puts variable `v` at `p`, with its bounds.
+pub fn Places.seat(mut b: Places, lp: Lp, bounds: Bounds, p: Pos, v: Var) {
+    b.basic.put(p, v)
+    b.lower.put(p, bounds.lo.at(v))
+    b.upper.put(p, bounds.up.at(v))
+    b.tolerance.put(p, lp.tolerance.at(v))
+    b.least.put(p, lp.least.at(v))
+}
+/// Works out again how far `p` is outside.
+@inline(always)
+pub fn Places.check(mut b: Places, p: Pos) {
+    let v = b.value.at(p)
+    let q = larger(b.lower.at(p) - v, v - b.upper.at(p))
+    let f = if q > b.tolerance.at(p) { q * q } else { 0.0 }
+    b.miss.put(p, f)
+    if f > 0.0 && !b.listed.at(p) {
+        b.listed.put(p, true)
+        b.list[b.num] = p
+        b.num += 1
+    }
+}
+pub fn Places.forget_misses(mut b: Places) {
+    for k in 0..b.num { b.listed.put(b.list[k], false) }
+    b.num = 0
+}
+
+/// The position with the largest squared miss for its weight.
+pub fn Places.worst(mut b: Places) -> Option<Pos> {
+    let miss = b.miss.all()
+    let weight = b.weight.all()
+    let listed = b.listed.all_mut()
+    let list = b.list.view_of_mut()
+    let bn = 0.0
+    let bd = 1.0
+    let best: Option<Pos> = .None
+    let k: u64 = 0
+    for t in 0..b.num {
+        let p = list[t]
+        let v = miss[p.i]
+        list[k] = p
+        listed[p.i] = v > 0.0
+        if v > 0.0 { k += 1 }
+        let w = weight[p.i]
+        if v * bd > bn * w {
+            bn = v
+            bd = w
+            best = .Some(p)
+        }
+    }
+    b.num = k
+    best
+}
+
+/// A step of the basic variables: `by` times the entering column, and what the weights need to know.
+@derive(Copy)
+pub struct Step { pub by: f64, pub own: f64, pub cross: f64 }
+
+/// The step at one position: value, weight and miss. `v` is the entry of the entering column and `t` that of the
+/// steepest-edge solve.
+@inline(always)
+priv fn Places.move_one(mut b: Places, s: Step, p: Pos, v: f64, t: f64) {
+    let x = b.value.at(p) - s.by * v
+    b.value.put(p, x)
+    b.weight.put(p, larger(b.weight.at(p) + v * (s.own * v + s.cross * t), b.least.at(p)))
+    let q = larger(b.lower.at(p) - x, x - b.upper.at(p))
+    if q > b.tolerance.at(p) {
+        b.miss.put(p, q * q)
+        if !b.listed.at(p) {
+            b.listed.put(p, true)
+            b.list[b.num] = p
+            b.num += 1
+        }
+    } else {
+        b.miss.put(p, 0.0)
+    }
+}
+/// The step at the active positions. The order in which rows are listed decides ties.
+pub fn Places.move_active(mut b: Places, s: Step, active: u64, col: nodelp.desk.Loaded, tau: nodelp.desk.Loaded) {
+    if col.ascending && 2 * col.nk > active {
+        for q in 0..active {
+            let p = pos(q)
+            let v = col.a.at(p)
+            if v != 0.0 { b.move_one(s, p, v, tau.a.at(p)) }
+        }
+    } else {
+        for k in 0..col.nk {
+            let p = col.ix[k]
+            let v = col.a.at(p)
+            if v != 0.0 { b.move_one(s, p, v, tau.a.at(p)) }
+        }
+    }
+}
+/// The step on the slack rows of the packed column `col`, with the steepest-edge values in that order.
+pub fn Places.move_slacks(mut b: Places, s: Step, col: nodelp.desk.Loaded, tau: [f64]) {
+    for k in 0..col.nz - col.nk {
+        let v = col.sl[k]
+        if v != 0.0 { b.move_one(s, col.ix[col.nk + k], v, tau[k]) }
+    }
+}
+
+// ------------------------------------------------------------------ pivotal row and ratio test
+
+/// The pivotal row on the nonbasic variables that aren't fixed.
+pub struct PivotalRow {
+    pub var: Vec<Var>
+    pub alpha: Vec<f64>
+    pub num: u64
+    /// Zero between calls.
+    priv sum: Vec<f64>
+}
+pub fn PivotalRow.new(lp: Lp) -> PivotalRow {
+    PivotalRow { var: Vec.filled(lp.total + 1, Var { i: 0 }), alpha: Vec.filled<f64>(lp.total + 1, 0.0), num: 0, sum: Vec.filled<f64>(lp.n + 1, 0.0) }
+}
+
+pub fn PivotalRow.price(mut r: PivotalRow, lp: Lp, rows: RowLists, inv: Inverse, place: Table<Var, Pos>, rho: nodelp.desk.Loaded) needs { Work } {
+    let col = rows.col.view_of()
+    let val = rows.val.view_of()
+    let y = r.sum.view_of_mut()
+    let work: u64 = 0
+    for k in 0..rho.nz {
+        let i = inv.row_of.at(rho.ix[k])
+        work += (rows.active_end.at(i) - rows.start[i.i]).to_u64()
+    }
+    Work.count(.SparseEntry, work + rho.nz)
+    let few = work < rows.active.len() / 2
+    let mark = few && !lp.plain_sums
+    for k in 0..rho.nz {
+        let p = rho.ix[k]
+        let i = inv.row_of.at(p)
+        let x = rho.a.at(p)
+        for e in rows.start[i.i]..rows.active_end.at(i) {
+            let j = col[e].i
+            let t = y[j] + val[e] * x
+            y[j] = if mark { marked(t) } else { t }
+        }
+    }
+    // Few terms: the columns in the order of the first term of each. The other terms of a column find the
+    // zero that the first one leaves
+    let to = r.var.view_of_mut()
+    let alpha = r.alpha.view_of_mut()
+    let nz: u64 = 0
+    if few {
+        for k in 0..rho.nz {
+            let i = inv.row_of.at(rho.ix[k])
+            for e in rows.start[i.i]..rows.active_end.at(i) {
+                let j = col[e]
+                let v = y[j.i]
+                y[j.i] = 0.0
+                to[nz] = j
+                alpha[nz] = v
+                if v.abs() > TINY { nz += 1 }
+            }
+        }
+    } else {
+        for j in rows.active {
+            let v = y[j.i]
+            y[j.i] = 0.0
+            to[nz] = j
+            alpha[nz] = v
+            if v.abs() > TINY { nz += 1 }
+        }
+    }
+    let none = lp.nowhere()
+    for k in 0..rho.nk {
+        let p = rho.ix[k]
+        let j = lp.slack(inv.row_of.at(p))
+        to[nz] = j
+        alpha[nz] = rho.a.at(p)
+        if place.at(j).i >= none.i { nz += 1 }
+    }
+    r.num = nz
+}
+
+/// A variable that the step may pass: its alpha and its dual value towards zero, and the range it can flip over.
+@derive(Copy)
+pub struct Candidate { pub a: f64, pub dj: f64, pub range: f64, pub j: Var }
+
+/// The ratio test with bound flips. Candidates come in groups, each within the largest step that keeps the dual
+/// values of those that are left above minus the tolerance.
+pub struct Ratio {
+    pub taken: Vec<Candidate>
+    /// Group g is `taken[group[g]..group[g + 1]]`.
+    pub group: Vec<u32>
+    priv a: Vec<f64>
+    priv dj: Vec<f64>
+    priv var: Vec<Var>
+    priv hit: Vec<u32>
+    /// Whether the last test took few candidates in one group. Then a shorter scan is worth a try.
+    pub few: bool
+}
+pub fn Ratio.new(lp: Lp) -> Ratio {
+    Ratio { taken: [], group: [0], a: Vec.filled<f64>(lp.total + 1, 0.0), dj: Vec.filled<f64>(lp.total + 1, 0.0), var: Vec.filled(lp.total + 1, Var { i: 0 }), hit: Vec.filled<u32>(lp.total + 1, 0), few: true }
+}
+
+/// Finds the groups. `slope` is what the infeasibility still allows, and comes back as what is left of it.
+pub fn Ratio.test(mut t: Ratio, r: PivotalRow, bounds: Bounds, d: Table<Var, f64>, side: Table<Var, Side>, sg: f64, least: f64, tol: f64, mut slope: f64) {
+    t.taken.clear()
+    t.group.clear()
+    t.group.push(0)
+    if t.few && t.first_group(r, bounds, d, side, sg, least, tol, mut slope) {
+        t.few = t.taken.len() <= r.num / 16
+        return
+    }
+    t.taken.clear()
+    let a = t.a.view_of_mut()
+    let dj = t.dj.view_of_mut()
+    let nc: u64 = 0
+    for k in 0..r.num {
+        let j = r.var[k]
+        let s = side.at(j)
+        let dir = s.sign()
+        let al = r.alpha[k] * (dir * sg)
+        let dual = d.at(j) * dir
+        if s == .Free {
+            al = al.abs()
+            dual = 0.0
+        }
+        a[nc] = al
+        dj[nc] = dual
+        t.var[nc] = j
+        if al > least { nc += 1 }
+    }
+    let from: u64 = 0
+    let pass: u64 = 0
+    while t.taken.len() < nc && slope >= 0.0 {
+        let cn = t.taken.len()
+        let step = INF
+        let set_by: Option<u64> = .None
+        let num = cn
+        for k in from..nc {
+            if !(dj[k] <= step * a[k]) { continue }
+            t.hit[num] = k.to_u32()
+            num += 1
+            let rel = dj[k] + tol
+            if rel < step * a[k] {
+                step = rel / a[k]
+                set_by = .Some(k)
+            }
+        }
+        let .Some(kn) = set_by else { break }
+        if pass == 0 {
+            for h in 0..num {
+                let k = t.hit[h].to_u64()
+                if dj[k] <= step * a[k] {
+                    let c = Candidate { a: a[k], dj: dj[k], range: bounds.up.at(t.var[k]) - bounds.lo.at(t.var[k]), j: t.var[k] }
+                    slope -= c.range * c.a
+                    t.hit[t.taken.len()] = k.to_u32()
+                    t.taken.push(c)
+                    a[k] = std.f64.NAN // no scan finds it again
+                }
+            }
+        } else {
+            // The entries in front move to the places of the last group: their order decides ties
+            while from < cn {
+                let k = t.hit[from].to_u64()
+                a[k] = a[from]
+                dj[k] = dj[from]
+                t.var[k] = t.var[from]
+                if kn == from { kn = k }
+                from += 1
+            }
+            for k in from..nc {
+                // The one that set the step is taken even if rounding leaves it outside
+                if dj[k] <= step * a[k] || k == kn {
+                    let c = Candidate { a: a[k], dj: dj[k], range: bounds.up.at(t.var[k]) - bounds.lo.at(t.var[k]), j: t.var[k] }
+                    slope -= c.range * c.a
+                    t.hit[t.taken.len()] = k.to_u32()
+                    t.taken.push(c)
+                    a[k] = std.f64.NAN
+                }
+            }
+        }
+        if t.taken.len() > from { t.group.push(t.taken.len().to_u32()) }
+        pass += 1
+    }
+    t.few = t.group.len() < 3 && t.taken.len() <= r.num / 16
+}
+
+/// Most tests end in the first group. The step only shrinks, so few candidates are within it when this scan
+/// meets them. Returns false if another group may follow, and then leaves the slope as it was.
+priv fn Ratio.first_group(mut t: Ratio, r: PivotalRow, bounds: Bounds, d: Table<Var, f64>, side: Table<Var, Side>, sg: f64, least: f64, tol: f64, mut slope: f64) -> bool {
+    let a = t.a.view_of_mut()
+    let dj = t.dj.view_of_mut()
+    let sides = side.all()
+    let duals = d.all()
+    let nc: u64 = 0
+    let step = std.f64.MAX
+    let var_ = r.var.view_of()
+    let alpha = r.alpha.view_of()
+    for k in 0..r.num {
+        let j = var_[k]
+        let s = sides[j.i]
+        let dir = s.sign()
+        let al = alpha[k] * dir * sg
+        let dual = duals[j.i] * dir
+        if s == .Free {
+            al = al.abs()
+            dual = 0.0
+        }
+        if dual <= step * al && al > least {
+            a[nc] = al
+            dj[nc] = dual
+            t.var[nc] = j
+            nc += 1
+            let rel = dual + tol
+            if rel < step * al { step = rel / al }
+        }
+    }
+    let rest = slope
+    for k in 0..nc {
+        if dj[k] <= step * a[k] {
+            let j = t.var[k]
+            let c = Candidate { a: a[k], dj: dj[k], range: bounds.up.at(j) - bounds.lo.at(j), j }
+            rest -= c.range * c.a
+            t.taken.push(c)
+        }
+    }
+    if nc > 0 && !(rest < 0.0) { return false }
+    slope = rest
+    if t.taken.len() > 0 { t.group.push(t.taken.len().to_u32()) }
+    true
+}

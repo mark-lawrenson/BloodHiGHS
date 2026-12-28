@@ -1,0 +1,98 @@
+namespace nodelp.desk
+
+/// Work vectors by position that are zero everywhere. Only the desk hands them out, and only as `Loaded`.
+pub struct Desk {
+    priv free: Vec<Sheet>
+    priv size: u64
+    priv rows: u64
+    priv entries: u64
+}
+
+struct Sheet {
+    a: nodelp.Table<nodelp.Pos, f64>
+    ix: Vec<nodelp.Pos>
+    sl: Vec<f64>
+    touched: Vec<nodelp.Pos>
+}
+
+/// A sparse vector in use. It is linear: a path that ends without `Desk.wipe` doesn't compile, so no solve
+/// can start on what another one has left.
+pub linear struct Loaded {
+    /// By position. Zero where nothing is listed.
+    pub a: nodelp.Table<nodelp.Pos, f64>
+    /// The positions of the values: `ix[..nk]` are active, `ix[nk..nz]` are slack rows.
+    pub ix: Vec<nodelp.Pos>
+    pub nz: u64
+    pub nk: u64
+    /// Once packed, the values on the slack rows are here and no longer in `a`.
+    pub sl: Vec<f64>
+    pub packed: bool
+    pub ascending: bool
+    /// Slack rows that may hold a value in `a`, and how many. The list belongs to this vector, so that a
+    /// second solve can't overwrite it.
+    pub touched: Vec<nodelp.Pos>
+    pub num_touched: u64
+}
+
+/// `size` positions, of which at most `rows` are slack rows; `entries` more can be listed twice.
+pub fn Desk.new(size: u64, rows: u64, entries: u64) -> Desk {
+    let d = Desk { free: [], size, rows, entries }
+    for k in 0..4u64 {
+        let s = d.sheet()
+        d.free.push(move s)
+    }
+    move d
+}
+
+priv fn Desk.sheet(d: Desk) -> Sheet {
+    let none = nodelp.Pos { i: 0 }
+    Sheet {
+        a: nodelp.Table.filled(d.size, 0.0),
+        ix: Vec.filled(d.size + d.entries + 4, none),
+        sl: Vec.filled(d.rows + 1, 0.0),
+        touched: Vec.filled(d.size + d.rows + d.entries + 4, none),
+    }
+}
+
+pub fn Desk.open(mut d: Desk) -> Loaded {
+    if d.free.is_empty() {
+        let more = d.sheet()
+        d.free.push(move more)
+    }
+    let s = d.free.swap_remove(d.free.len() - 1) ?? d.sheet()
+    let Sheet { a, ix, sl, touched } = move s
+    Loaded { a: move a, ix: move ix, nz: 0, nk: 0, sl: move sl, packed: false, ascending: false, touched: move touched, num_touched: 0 }
+}
+
+/// Zeroes what is listed and takes the vector back.
+pub fn Desk.wipe(mut d: Desk, move v: Loaded) {
+    let Loaded { a, ix, nz, nk, sl, packed, ascending, touched, num_touched } = move v
+    let num = if packed { nk } else { nz }
+    let x = a.all_mut()
+    for k in 0..num { x[ix[k].i] = 0.0 }
+    for k in 0..num_touched { x[touched[k].i] = 0.0 }
+    d.free.push(Sheet { a: move a, ix: move ix, sl: move sl, touched: move touched })
+}
+
+/// Zeroes the vector for another use by the same owner.
+pub fn Loaded.clear(mut v: Loaded) {
+    let x = v.a.all_mut()
+    for k in 0..(if v.packed { v.nk } else { v.nz }) { x[v.ix[k].i] = 0.0 }
+    for k in 0..v.num_touched { x[v.touched[k].i] = 0.0 }
+    v.nz = 0
+    v.nk = 0
+    v.num_touched = 0
+    v.packed = false
+    v.ascending = false
+}
+
+/// How many vectors are on the desk.
+pub fn Desk.num_free(d: Desk) -> u64 { d.free.len() }
+
+/// Whether every vector on the desk is zero, which the types can't say.
+pub fn Desk.is_clean(d: Desk) -> bool {
+    for s in d.free {
+        for x in s.a.all() { if x != 0.0 { return false } }
+    }
+    true
+}

@@ -1,0 +1,85 @@
+namespace nodelp
+
+/// Work that the search clock counts, so that two runs of one search read the same time. A function that
+/// counts says so with `needs { Work }`, and nothing else in the kernel can move the clock.
+@derive(Copy, Eq)
+pub enum Cost {
+    Iteration
+    DenseEntry
+    SparseEntry
+    UpdateEntry
+    FactorRow
+    LoadEntry
+}
+
+@inline(always)
+pub fn Cost.picoseconds(c: Cost) -> u64 {
+    match c {
+        .Iteration => 4_367_210
+        .DenseEntry => 3_770
+        .SparseEntry => 3_770
+        .UpdateEntry => 990
+        .FactorRow => 224_840
+        .LoadEntry => 115_700
+    }
+}
+
+pub service Work {
+    fn count(cost: Cost, n: u64) -> ();
+}
+
+/// Adds everything up in one place.
+pub layer Work.Total(total: view std.sync.Atomic<u64>): Work {
+    @inline(always)
+    fn count(cost: Cost, n: u64) -> () { add(total, cost.picoseconds() * n) }
+}
+pub layer Work.Off: Work {
+    fn count(cost: Cost, n: u64) -> () { }
+}
+@inline(always)
+priv fn add(total: std.sync.Atomic<u64>, n: u64) {
+    // one writer at a time: a load and a store cost less than a locked addition
+    total.store(total.load(.Relaxed) + n, .Relaxed)
+}
+
+/// Whoever can end a solve early: another thread that has the answer, or the time limit.
+pub service Halt {
+    /// Asked at every pivot. The solve ends with `.Stopped`.
+    fn stopped() -> bool;
+    /// Asked at every factorisation. The kernel is lost then.
+    fn out_of_time() -> bool;
+}
+pub layer Halt.Never: Halt {
+    @inline(always)
+    fn stopped() -> bool { false }
+    @inline(always)
+    fn out_of_time() -> bool { false }
+}
+
+/// Why a kernel can't go on. Its LP has to be loaded again.
+@derive(Copy, Eq, Show)
+pub enum Why {
+    Singular
+    OutOfTime
+    BadBasis
+    /// The pivot disagrees between its row and its column, or no pivot is left, on a fresh factor.
+    Unstable
+    Unbounded
+    NoCleanEnd
+    NotFinite
+    /// The snapshot was only marked, and a later one has its basis.
+    NotKept
+    WrongSigns
+}
+@derive(Copy, Eq, Show)
+pub struct Lost { pub why: Why }
+
+/// How a solve ends.
+@derive(Copy, Eq, Show)
+pub enum End {
+    Optimal
+    Infeasible
+    Cutoff
+    IterationLimit
+    Stopped
+}

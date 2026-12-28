@@ -1,0 +1,172 @@
+namespace nodelp
+
+/// The matrix by row. In each row the columns that PRICE has to see, nonbasic and not fixed, come first.
+pub struct RowLists {
+    pub start: Vec<u32>
+    pub active_end: Table<Row, u32>
+    pub col: Vec<Var>
+    pub val: Vec<f64>
+    /// Where each entry of a column is in its row, and back.
+    priv to_row: Vec<u32>
+    priv to_col: Vec<u32>
+    /// The active columns, and the place of each.
+    pub active: Vec<Var>
+    priv place: Table<Var, u32>
+    /// Every column that has moved since the snapshot `sorted` was put in order.
+    priv sorted: u64
+    priv moved: Vec<Moved>
+    priv moved_from: Vec<u32>
+}
+@derive(Copy)
+priv struct Moved { j: Var, place: u32 }
+priv const UNLISTED: u32 = std.u32.MAX
+
+pub fn RowLists.new(lp: Lp) -> RowLists {
+    let nz = lp.value.len()
+    let start = Vec.filled<u32>(lp.m + 1, 0)
+    for i in lp.index { start[i.i + 1] += 1 }
+    for i in 0..lp.m { start[i + 1] += start[i] }
+    let ends: Vec<u32> = Vec.with_capacity(lp.m)
+    for i in 0..lp.m { ends.push(start[i]) }
+    let next = ends.clone()
+    let r = RowLists { start: move start, active_end: Table.of(move ends), col: Vec.filled(nz, var(0)), val: Vec.filled<f64>(nz, 0.0),
+        to_row: Vec.filled<u32>(nz, 0), to_col: Vec.filled<u32>(nz, 0), active: [], place: Table.filled<Var, u32>(lp.n, UNLISTED),
+        sorted: 0, moved: [], moved_from: [] }
+    for j in 0..lp.n {
+        for k in lp.start[j]..lp.start[j + 1] {
+            let i = lp.index[k].i
+            r.set_entry(next[i], var(j), k, lp.value[k])
+            next[i] += 1
+        }
+    }
+    move r
+}
+@inline(always)
+priv fn RowLists.set_entry(mut r: RowLists, p: u32, j: Var, k: u32, v: f64) {
+    r.col[p] = j
+    r.val[p] = v
+    r.to_row[k] = p
+    r.to_col[p] = k
+}
+@inline(always)
+priv fn RowLists.swap(mut r: RowLists, a: u32, b: u32) {
+    if a == b { return }
+    let x = a.to_u64()
+    let y = b.to_u64()
+    r.col.swap(x, y)
+    r.val.swap(x, y)
+    r.to_col.swap(x, y)
+    r.to_row[r.to_col[a]] = a
+    r.to_row[r.to_col[b]] = b
+}
+@inline(always)
+pub fn RowLists.is_active(r: RowLists, j: Var) -> bool { r.place.at(j) != UNLISTED }
+
+priv fn RowLists.forward(mut r: RowLists, lp: Lp, k: u32, from: u32) {
+    let i = lp.index[k]
+    let to = r.active_end.at(i)
+    r.swap(from, to)
+    r.active_end.put(i, to + 1)
+}
+priv fn RowLists.backward(mut r: RowLists, lp: Lp, k: u32, from: u32) {
+    let i = lp.index[k]
+    let to = r.active_end.at(i) - 1
+    r.active_end.put(i, to)
+    r.swap(from, to)
+}
+
+/// Puts a column in front of its rows, or behind.
+pub fn RowLists.set_active(mut r: RowLists, lp: Lp, j: Var, active: bool) {
+    let q = r.place.at(j)
+    if active == (q != UNLISTED) { return }
+    if r.sorted != 0 { r.note(lp, j, q) }
+    if active {
+        r.place.put(j, r.active.len().to_u32())
+        r.active.push(j)
+        for k in lp.start[j.i]..lp.start[j.i + 1] { r.forward(lp, k, r.to_row[k]) }
+    } else {
+        let last = r.active[r.active.len() - 1]
+        r.active[q] = last
+        r.active.truncate(r.active.len() - 1)
+        r.place.put(last, q)
+        r.place.put(j, UNLISTED)
+        for k in lp.start[j.i]..lp.start[j.i + 1] { r.backward(lp, k, r.to_row[k]) }
+    }
+}
+
+priv fn RowLists.note(mut r: RowLists, lp: Lp, j: Var, place: u32) {
+    if r.moved_from.len() + 2 * r.moved.len() > r.to_row.len() {
+        r.sorted = 0
+        return
+    }
+    for k in lp.start[j.i]..lp.start[j.i + 1] { r.moved_from.push(r.to_row[k]) }
+    r.moved.push(Moved { j, place })
+}
+/// The next solve starts somewhere else, so that the moves need not be kept.
+pub fn RowLists.unsort(mut r: RowLists) { r.sorted = 0 }
+
+/// Puts the lists in the order that depends only on which columns are active. `serial` names the snapshot.
+pub fn RowLists.put_in_order(mut r: RowLists, lp: Lp, serial: u64, is_active: Var -> bool) {
+    if r.sorted == serial {
+        r.move_back(lp)
+        return
+    }
+    let front: Vec<u32> = Vec.filled<u32>(lp.m, 0)
+    r.active.clear()
+    for q in 0..lp.n {
+        let j = var(q)
+        if is_active(j) {
+            r.place.put(j, r.active.len().to_u32())
+            r.active.push(j)
+            for k in lp.start[q]..lp.start[q + 1] { front[lp.index[k].i] += 1 }
+        } else {
+            r.place.put(j, UNLISTED)
+        }
+    }
+    let back: Vec<u32> = Vec.with_capacity(lp.m)
+    for i in 0..lp.m {
+        let end = r.start[i] + front[i]
+        r.active_end.put(row(i), end)
+        back.push(end)
+        front[i] = r.start[i]
+    }
+    for q in 0..lp.n {
+        let j = var(q)
+        let active = r.is_active(j)
+        for k in lp.start[q]..lp.start[q + 1] {
+            let i = lp.index[k].i
+            let p = if active { front[i] } else { back[i] }
+            if active { front[i] = p + 1 } else { back[i] = p + 1 }
+            r.set_entry(p, j, k, lp.value[k])
+        }
+    }
+    r.moved.clear()
+    r.moved_from.clear()
+    r.sorted = serial
+}
+
+priv fn RowLists.move_back(mut r: RowLists, lp: Lp) {
+    while r.moved.try_pop() is .Some(one) {
+        let j = one.j
+        let begin = lp.start[j.i]
+        let first = r.moved_from.len().to_u32() - (lp.start[j.i + 1] - begin)
+        if one.place == UNLISTED {
+            for k in begin..lp.start[j.i + 1] { r.backward(lp, k, r.moved_from[first + (k - begin)]) }
+            r.active.truncate(r.active.len() - 1)
+            r.place.put(j, UNLISTED)
+        } else {
+            for k in begin..lp.start[j.i + 1] { r.forward(lp, k, r.moved_from[first + (k - begin)]) }
+            let last = r.active.len().to_u32()
+            r.active.push(j)
+            // another column stands at that place, if j wasn't the last one
+            if one.place != last {
+                let other = r.active[one.place]
+                r.active[last] = other
+                r.place.put(other, last)
+            }
+            r.active[one.place] = j
+            r.place.put(j, one.place)
+        }
+        r.moved_from.truncate(first.to_u64())
+    }
+}
