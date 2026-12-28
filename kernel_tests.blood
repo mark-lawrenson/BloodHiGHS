@@ -51,7 +51,7 @@ fn certifies(k: Kernel, q: Model, lower: Vec<f64>, upper: Vec<f64>, end: End, si
     let y: Vec<f64> = []
     for i in 0..q.m { y.push(if infeasible { sign * k.answer.ray.at(row(i)) } else { k.answer.dual.at(var(q.n + i)) }) }
     for j in 0..q.n {
-        let x = k.answer.value.at(var(j))
+        let x = k.answer.value.at(var(j)).v
         let z = if infeasible { 0.0 } else { q.cost[j] }
         for e in q.start[j]..q.start[j + 1] {
             activity[q.index[e].i] += q.value[e] * x
@@ -67,16 +67,16 @@ fn certifies(k: Kernel, q: Model, lower: Vec<f64>, upper: Vec<f64>, end: End, si
     }
     if infeasible { bound > 1.0e-7 } else { (bound - value).abs() < 1.0e-5 }
 }
-fn same_bits(a: Table<Var, f64>, b: Table<Var, f64>) -> bool {
-    for j in 0..a.len() { if a.at(var(j)).to_bits() != b.at(var(j)).to_bits() { return false } }
+fn same_bits(a: Table<Var, nodelp.bounds.Own>, b: Table<Var, nodelp.bounds.Own>) -> bool {
+    for j in 0..a.len() { if a.at(var(j)).v.to_bits() != b.at(var(j)).v.to_bits() { return false } }
     true
 }
 
 test "an answer proves itself and leaves the desk clean" (seed: u64, mut t: std.Tape) {
     let q = draw_model(mut t)
     let k = Kernel.new(q, Options {})
-    provide { Work.Off, Halt.Never } {
-        k.cold(slack_basis(q), q.lower, q.upper, 1000)?
+    provide { Silent, Limits.Usual(INF) } {
+        k.cold(slack_basis(q), nodelp.bounds.owns(q.lower), nodelp.bounds.owns(q.upper), 1000)?
         let end = k.solve(1000)?
         assert proves(k, q, q.lower, q.upper, end)
         assert k.is_tidy()
@@ -85,7 +85,7 @@ test "an answer proves itself and leaves the desk clean" (seed: u64, mut t: std.
         let j = t.pick(q.n)
         upper[j] = 0.0
         if end == .Optimal {
-            k.set_bounds(q.lower, upper)
+            k.set_bounds(nodelp.bounds.owns(q.lower), nodelp.bounds.owns(upper))
             let next = k.solve(1000)?
             assert proves(k, q, q.lower, upper, next)
             assert k.is_tidy()
@@ -96,21 +96,21 @@ test "an answer proves itself and leaves the desk clean" (seed: u64, mut t: std.
 test "a return to a snapshot repeats a solve to the bit" (seed: u64, mut t: std.Tape) {
     let q = draw_model(mut t)
     let k = Kernel.new(q, Options {})
-    provide { Work.Off, Halt.Never } {
-        k.cold(slack_basis(q), q.lower, q.upper, 1000)?
+    provide { Silent, Limits.Usual(INF) } {
+        k.cold(slack_basis(q), nodelp.bounds.owns(q.lower), nodelp.bounds.owns(q.upper), 1000)?
         if k.solve(1000)? == .Optimal {
             let status = k.status()
             let mark = k.snapshot([s == .Basic for s in status.all()])
             k.restore(mark, .Exact)?
             let upper = q.upper.clone()
             upper[t.pick(q.n)] = 0.0
-            k.set_bounds(q.lower, upper)
+            k.set_bounds(nodelp.bounds.owns(q.lower), nodelp.bounds.owns(upper))
             let p0 = k.pivots
             let first = k.solve(1000)?
             let p1 = k.pivots
             let value = k.answer.value.clone()
             k.restore(mark, .Exact)?
-            k.set_bounds(q.lower, upper)
+            k.set_bounds(nodelp.bounds.owns(q.lower), nodelp.bounds.owns(upper))
             let second = k.solve(1000)?
             assert first == second
             assert k.pivots - p1 == p1 - p0
@@ -122,18 +122,45 @@ test "a return to a snapshot repeats a solve to the bit" (seed: u64, mut t: std.
 test "a stale mark is refused" {
     let q = Model { n: 1, m: 1, start: [0, 1], index: [row(0)], value: [1.0], cost: [-1.0], lower: [0.0], upper: [4.0], row_lower: [-INF], row_upper: [2.0], offset: 0.0 }
     let k = Kernel.new(q, Options {})
-    provide { Work.Off, Halt.Never } {
-        k.cold(slack_basis(q), q.lower, q.upper, 100)?
+    provide { Silent, Limits.Usual(INF) } {
+        k.cold(slack_basis(q), nodelp.bounds.owns(q.lower), nodelp.bounds.owns(q.upper), 100)?
         assert k.solve(100)? == .Optimal
-        assert k.answer.value.at(var(0)) == 2.0
+        assert k.answer.value.at(var(0)).v == 2.0
         let first = k.snapshot([true, false])
-        k.keep() // a mark alone would not outlive the next one
+        let _ = k.keep() // a mark alone would not outlive the next one
         let later = k.snapshot([true, false])
         k.restore(first, .Exact)?
-        k.keep()
+        let _ = k.keep()
         let newer = k.snapshot([true, false]) // in the place that the stale one names
-        k.keep()
+        let _ = k.keep()
         assert try { k.restore(later, .Exact)? } is .Err(_)
         assert try { k.restore(newer, .Exact)? } is .Ok(_)
     }
+}
+
+test "a scope with other limits leaves the ones outside alone" {
+    provide { Silent, Limits.Usual(5.0) } {
+        let inside = provide { Limits.NoCutoff } { (Limits.cutoff(), Limits.dual_tolerance()) }
+        assert inside == (INF, 1.0e-7)
+        assert provide { Limits.Sharp(Tolerance(1.0e-11)) } { Limits.dual_tolerance() } == 1.0e-11
+        assert Limits.cutoff() == 5.0
+        assert Limits.dual_tolerance() == 1.0e-7
+    }
+}
+
+test "a log hears of a solve and changes no bit" (seed: u64, mut t: std.Tape) {
+    let q = draw_model(mut t)
+    let a = Kernel.new(q, Options {})
+    let b = Kernel.new(q, Options {})
+    let end = provide { Silent, Limits.Usual(INF) } {
+        a.cold(slack_basis(q), nodelp.bounds.owns(q.lower), nodelp.bounds.owns(q.upper), 1000)?
+        a.solve(1000)?
+    }
+    let events: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    provide { Work.Off, Halt.Never, Trace.Count(events), nodelp.costs.Shift.Quiet, nodelp.dice.Chance.Seeded, nodelp.room.Grow.Freely, Limits.Usual(INF) } {
+        b.cold(slack_basis(q), nodelp.bounds.owns(q.lower), nodelp.bounds.owns(q.upper), 1000)?
+        assert b.solve(1000)? == end
+    }
+    assert a.pivots == b.pivots
+    assert end != .Optimal || same_bits(a.answer.value, b.answer.value)
 }

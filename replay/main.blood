@@ -106,8 +106,8 @@ struct Hook {
     model: nodelp.Model
     kernel: nodelp.Kernel
     status: std.Vec<nodelp.Status>
-    lower: Vec<f64>
-    upper: Vec<f64>
+    lower: Vec<nodelp.bounds.Own>
+    upper: Vec<nodelp.bounds.Own>
     /// The basis the kernel stands at, if a solve has left it at one.
     now: Option<Vec<bool>>
     stale: bool
@@ -116,19 +116,19 @@ struct Hook {
 fn Hook.new(options: nodelp.Options, move model: nodelp.Model) -> Hook {
     let kernel = nodelp.Kernel.new(model, options)
     let status = Vec.filled(model.n + model.m, nodelp.Status.Lower)
-    let lower = model.lower.clone()
-    let upper = model.upper.clone()
+    let lower = nodelp.bounds.owns(model.lower)
+    let upper = nodelp.bounds.owns(model.upper)
     Hook { options, model: move model, kernel: move kernel, status: move status, lower: move lower, upper: move upper, now: .None, stale: false }
 }
 fn Hook.set(mut h: Hook, move model: nodelp.Model) {
     h.status = Vec.filled(model.n + model.m, nodelp.Status.Lower)
-    h.lower = model.lower.clone()
-    h.upper = model.upper.clone()
+    h.lower = nodelp.bounds.owns(model.lower)
+    h.upper = nodelp.bounds.owns(model.upper)
     h.model = move model
     h.stale = true
 }
 
-fn Hook.start(mut h: Hook, is_basic: Vec<bool>, fixed: bool) needs { nodelp.Work, nodelp.Halt } fails { nodelp.Lost } {
+fn Hook.start(mut h: Hook, is_basic: Vec<bool>, fixed: bool) needs { nodelp.Solve } fails { nodelp.Lost } {
     if !fixed {
         h.kernel.forget_order()
         if h.now is .Some(now) && now == is_basic {
@@ -148,9 +148,8 @@ fn Hook.start(mut h: Hook, is_basic: Vec<bool>, fixed: bool) needs { nodelp.Work
     if fixed { h.kernel.restore(mark, .Exact)? }
 }
 
-fn Hook.try_solve(mut h: Hook, r: Request) -> nodelp.End needs { nodelp.Work, nodelp.Halt } fails { nodelp.Lost } {
+fn Hook.try_solve(mut h: Hook, r: Request) -> nodelp.End needs { nodelp.Solve } fails { nodelp.Lost } {
     let is_basic = [s == .Basic for s in h.status]
-    h.kernel.cutoff = r.cutoff
     h.start(is_basic, r.flags & 2 != 0)?
     h.now = .None
     let end = h.kernel.solve(if r.limit < 10000 { r.limit.to_u64() } else { 10000 })?
@@ -159,18 +158,18 @@ fn Hook.try_solve(mut h: Hook, r: Request) -> nodelp.End needs { nodelp.Work, no
             let room = 2.5e-7 * nodelp.larger(1.0, 1.0e-3 * h.kernel.objective.abs())
             end = h.kernel.sharpen(.Cost { room, tolerance: 1.0e-7, endless: 1.0e-12 }, 500)?
         } else if end == .Cutoff {
-            end = h.kernel.sharpen_dual(1.0e-11, 500)?
+            end = h.kernel.sharpen_dual(nodelp.Tolerance(1.0e-11), 500)?
         }
     }
     if r.flags & 16 != 0 { h.kernel.refresh()? }
     end
 }
 
-fn Hook.solve(mut h: Hook, r: Request) -> Option<nodelp.End> needs { nodelp.Work, nodelp.Halt } {
+fn Hook.solve(mut h: Hook, r: Request) -> Option<nodelp.End> needs { nodelp.Solve } {
     for (j, s) in r.basis { h.status[j] = s }
     for (j, l, u) in r.bounds {
-        h.lower[j] = l
-        h.upper[j] = u
+        h.lower[j] = nodelp.bounds.own(l)
+        h.upper[j] = nodelp.bounds.own(u)
     }
     if h.stale {
         h.kernel.reload(h.model)
@@ -200,7 +199,7 @@ fn digest(k: nodelp.Kernel, end: nodelp.End) -> (u64, u64) {
         for x in k.answer.ray.all() { mix(mut a, x.to_bits()) }
         mix(mut a, k.answer.ray_unit.to_bits())
     } else {
-        for x in k.answer.value.all() { mix(mut a, x.to_bits()) }
+        for x in k.answer.value.all() { mix(mut a, x.v.to_bits()) }
         for j in k.lp.n..k.lp.total { mix(mut a, k.answer.dual.at(nodelp.var(j)).to_bits()) }
     }
     let status = k.status()
@@ -230,7 +229,7 @@ fn digest(k: nodelp.Kernel, end: nodelp.End) -> (u64, u64) {
     (a, b)
 }
 
-fn run(all: Vec<Record>, total: std.sync.Atomic<u64>, quiet: bool) -> u64 needs { nodelp.Work, nodelp.Halt, std.sys.Stdio } fails { std.sys.IoError } {
+fn run(all: Vec<Record>, total: std.sync.Atomic<u64>, quiet: bool) -> u64 needs { nodelp.Work, nodelp.Halt, nodelp.Trace, nodelp.costs.Shift, nodelp.dice.Chance, nodelp.room.Grow, std.sys.Stdio } fails { std.sys.IoError } {
     let options: Map<u32, nodelp.Options> = Map.new()
     let at: Map<u32, u64> = Map.new()
     let hooks: Vec<Hook> = []
@@ -252,7 +251,7 @@ fn run(all: Vec<Record>, total: std.sync.Atomic<u64>, quiet: bool) -> u64 needs 
             .Solve { id, request } => {
                 let q = at.lookup(id) ?? 0
                 let before = hooks[q].kernel.pivots
-                let end = hooks[q].solve(request)
+                let end = provide { nodelp.Limits.Usual(request.cutoff) } { hooks[q].solve(request) }
                 let its = hooks[q].kernel.pivots - before
                 pivots += its
                 if quiet { continue }
@@ -282,7 +281,7 @@ pub fn main() -> u8 fails { std.sys.IoError, Truncated } {
         let all = parse(std.sys.Fs.read(args[0])?)?
         let passes = if args.len() > 1 { std.num.parse_u64(args[1]) ?? 0 } else { 0 }
         let total: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
-        provide { nodelp.Work.Total(total), nodelp.Halt.Never } {
+        provide { nodelp.Work.Total(total), nodelp.Halt.Never, nodelp.Trace.Off, nodelp.costs.Shift.Quiet, nodelp.dice.Chance.Seeded, nodelp.room.Grow.Freely } {
             if passes == 0 {
                 let _ = run(all, total, false)?
             }

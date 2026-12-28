@@ -2,12 +2,12 @@ namespace nodelp
 
 /// What a kernel keeps from one LP to the next.
 @derive(Copy)
-priv struct Habits { column: f64, edge: f64, row: f64, random: u64 }
+pub struct Habits { priv column: f64, priv edge: f64, priv row: f64, priv dice: nodelp.dice.Dice }
 
-/// What a solve has found, in the units of the LP.
+/// What a solve has found.
 pub struct Answer {
     /// Columns, then row activities.
-    pub value: Table<Var, f64>
+    pub value: Table<Var, nodelp.bounds.Own>
     /// Row duals, at the slacks.
     pub dual: Table<Var, f64>
     /// Weights of the rows that no point within the bounds satisfies, if infeasible.
@@ -19,7 +19,7 @@ pub struct Answer {
 
 pub struct Kernel {
     pub lp: Lp
-    pub bounds: Bounds
+    pub bounds: nodelp.bounds.Bounds
     pub place: Table<Var, Pos>
     pub side: Table<Var, Side>
     pub home: Table<Row, Pos>
@@ -27,16 +27,12 @@ pub struct Kernel {
     pub inv: Inverse
     pub x: Table<Var, f64>
     pub d: Table<Var, f64>
-    priv c: Table<Var, f64>
+    priv costs: nodelp.costs.Costs
     pub objective: f64
-    pub cutoff: f64
     pub answer: Answer
     /// Pivots over all solves.
     pub pivots: u64
-    priv perturbed: bool
-    priv shifted: f64
     priv offset: f64
-    priv dual_tolerance: f64
     priv max_updates: u64
     priv habits: Habits
     priv rows: RowLists
@@ -46,7 +42,7 @@ pub struct Kernel {
     priv bench: Bench
     priv desk: nodelp.desk.Desk
     priv spare: Vec<f64>
-    priv history: History
+    priv history: nodelp.past.History
 }
 
 @derive(Copy)
@@ -54,8 +50,6 @@ pub struct Options {
     pub max_updates: u64 = 48
     pub max_snapshots: u64 = 40
 }
-
-priv const SHIFT_TOLERANCE: f64 = 1.0e-9
 
 pub fn Kernel.new(q: Model, o: Options) -> Kernel {
     let (lp, bounds) = Lp.scaled(q, o.max_updates)
@@ -71,17 +65,17 @@ pub fn Kernel.new(q: Model, o: Options) -> Kernel {
     let desk = nodelp.desk.Desk.new(size, lp.m, lp.value.len())
     let row_ = PivotalRow.new(lp)
     let ratio = Ratio.new(lp)
-    let c = lp.cost.clone()
+    let costs = nodelp.costs.Costs.of(lp)
     let offset = lp.offset
     let m = lp.m
     Kernel {
         lp: move lp, bounds: move bounds, place: Table.filled(total, nowhere), side: Table.filled(total, Side.Fixed), home: Table.of(move home),
-        places: Places.new(size), inv: move inv, x: Table.filled<Var, f64>(total, 0.0), d: Table.filled<Var, f64>(total, 0.0), c: move c, objective: 0.0, cutoff: INF,
-        answer: Answer { value: Table.filled<Var, f64>(total, 0.0), dual: Table.filled<Var, f64>(total, 0.0), ray: Table.filled<Row, f64>(m, 0.0), ray_unit: 1.0, leaving: .None },
-        pivots: 0, perturbed: false, shifted: 0.0, offset, dual_tolerance: 1.0e-7, max_updates: o.max_updates,
-        habits: Habits { column: 0.1, edge: 0.1, row: 0.1, random: 88172645463325252 },
+        places: Places.new(size), inv: move inv, x: Table.filled<Var, f64>(total, 0.0), d: Table.filled<Var, f64>(total, 0.0), costs: move costs, objective: 0.0,
+        answer: Answer { value: Table.filled(total, nodelp.bounds.own(0.0)), dual: Table.filled<Var, f64>(total, 0.0), ray: Table.filled<Row, f64>(m, 0.0), ray_unit: 1.0, leaving: .None },
+        pivots: 0, offset, max_updates: o.max_updates,
+        habits: Habits { column: 0.1, edge: 0.1, row: 0.1, dice: nodelp.dice.Dice.new() },
         rows: move rows, row: move row_, ratio: move ratio, tools: move tools, bench: move bench, desk: move desk, spare: Vec.filled<f64>(m + 1, 0.0),
-        history: History.new(o.max_snapshots),
+        history: nodelp.past.History.new(o.max_snapshots),
     }
 }
 
@@ -90,7 +84,6 @@ pub fn Kernel.reload(mut k: Kernel, q: Model) {
     let new = Kernel.new(q, Options { max_updates: k.max_updates, max_snapshots: k.history.max })
     new.habits = k.habits
     new.pivots = k.pivots
-    new.cutoff = k.cutoff
     new.ratio.few = k.ratio.few
     new.history.continue_from(k.history)
     k = move new
@@ -101,7 +94,7 @@ pub fn Kernel.is_basic(k: Kernel, j: Var) -> bool { k.place.at(j) != k.lp.nowher
 @inline(always)
 pub fn Kernel.is_seated(k: Kernel, i: Row) -> bool { k.home.at(i).at() >= k.lp.cap }
 @inline(always)
-pub fn Kernel.off_cost(k: Kernel) -> bool { k.perturbed || k.shifted > SHIFT_TOLERANCE }
+pub fn Kernel.off_cost(k: Kernel) -> bool { k.costs.are_off() }
 
 pub fn Kernel.seat(mut k: Kernel, p: Pos, v: Var) {
     k.places.seat(k.lp, k.bounds, p, v)
@@ -113,21 +106,13 @@ pub fn Kernel.sync_active(mut k: Kernel, j: Var) {
         k.rows.set_active(k.lp, j, active)
     }
 }
-pub fn Kernel.true_costs(mut k: Kernel) {
-    if k.perturbed || k.shifted > 0.0 {
-        k.c.copy_from(k.lp.cost)
-        k.perturbed = false
-        k.shifted = 0.0
-    }
-}
-
 /// The bound at which a nonbasic variable rests, by the sign of its dual value. A wrong sign that no change of
 /// side cures is shifted away.
-pub fn Kernel.settle(mut k: Kernel, j: Var) -> f64 {
-    let l = k.bounds.lo.at(j)
-    let u = k.bounds.up.at(j)
+pub fn Kernel.settle(mut k: Kernel, j: Var) -> f64 needs { Limits, nodelp.costs.Shift } {
+    let l = k.bounds.lo(j)
+    let u = k.bounds.up(j)
     let d = k.d.at(j)
-    let tol = k.dual_tolerance
+    let tol = Limits.dual_tolerance()
     if l == u {
         k.side.put(j, .Fixed)
         return l
@@ -148,9 +133,8 @@ pub fn Kernel.settle(mut k: Kernel, j: Var) -> f64 {
     let (side, wrong, at) = if below { (Side.AtLower, d < -tol, l) } else if above { (Side.AtUpper, d > tol, u) } else { (Side.Free, d.abs() > tol, zero) }
     k.side.put(j, side)
     if wrong {
-        k.c.put(j, k.c.at(j) - d)
+        k.costs.perturb(j, - d)
         k.d.put(j, 0.0)
-        k.perturbed = true
     }
     at
 }
@@ -159,7 +143,7 @@ pub fn Kernel.settle(mut k: Kernel, j: Var) -> f64 {
 
 /// Factorises the basis whose structural variables are `cols`, on the rows `rows`. The slacks of all other rows
 /// are seated.
-priv fn Kernel.factorise(mut k: Kernel, move cols: Vec<Var>, rows: Vec<Row>) needs { Work } fails { Lost } {
+priv fn Kernel.factorise(mut k: Kernel, kept: nodelp.past.Kept, move cols: Vec<Var>, rows: Vec<Row>) needs { Work } fails { Lost } {
     Work.count(.FactorRow, k.lp.m)
     let pivots = factorise(mut k.bench, k.lp, move cols, rows) catch { Singular { .. } => fail Lost { why: .Singular } }
     let basic = pivots.col.clone()
@@ -175,9 +159,10 @@ priv fn Kernel.factorise(mut k: Kernel, move cols: Vec<Var>, rows: Vec<Row>) nee
 }
 
 /// Factorises the basis in force. Slacks that are basic in active positions take their rows back.
-priv fn Kernel.refactor(mut k: Kernel) needs { Work, Halt } fails { Lost } {
+priv fn Kernel.refactor(mut k: Kernel) needs { Work, Halt, Trace } fails { Lost } {
     if Halt.out_of_time() { fail Lost { why: .OutOfTime } }
-    k.keep()
+    Trace.event(.Refactor { updates: k.inv.updates.at.len() })
+    let kept = k.keep()
     let active = k.inv.active
     let cols: Vec<Var> = []
     let rows: Vec<Row> = []
@@ -200,12 +185,12 @@ priv fn Kernel.refactor(mut k: Kernel) needs { Work, Halt } fails { Lost } {
         if !k.is_seated(i) { rows.push(i) }
     }
     if cols.len() != rows.len() { fail Lost { why: .BadBasis } }
-    k.factorise(move cols, rows)?
+    k.factorise(kept, move cols, rows)?
     for q in 0..k.inv.active { k.places.weight.put(pos(q), weight.at(k.places.basic.at(pos(q)))) }
 }
 
 /// Fresh factor, duals, sides and values.
-pub fn Kernel.refresh(mut k: Kernel) needs { Work, Halt } fails { Lost } {
+pub fn Kernel.refresh(mut k: Kernel) needs { Work, Halt, Trace, Limits, nodelp.costs.Shift, nodelp.room.Grow } fails { Lost } {
     k.refactor()?
     k.compute_duals(false)
     for q in 0..k.lp.total {
@@ -213,9 +198,9 @@ pub fn Kernel.refresh(mut k: Kernel) needs { Work, Halt } fails { Lost } {
         if k.is_basic(j) { continue }
         let x = k.x.at(j)
         let s = k.side.at(j)
-        let rest = if s == .AtUpper { k.bounds.up.at(j) } else { k.bounds.lo.at(j) }
+        let rest = if s == .AtUpper { k.bounds.up(j) } else { k.bounds.lo(j) }
         // Most stay: only a wrong sign, or a bound that has moved, asks for more
-        let wrong = match s { .Fixed => false, .Free => true, _ => k.d.at(j) * s.sign() < -k.dual_tolerance }
+        let wrong = match s { .Fixed => false, .Free => true, _ => k.d.at(j) * s.sign() < -Limits.dual_tolerance() }
         if x.to_bits() != rest.to_bits() || x.abs() == INF || wrong {
             let to = k.settle(j)
             k.x.put(j, to)
@@ -225,7 +210,7 @@ pub fn Kernel.refresh(mut k: Kernel) needs { Work, Halt } fails { Lost } {
     k.compute_primal()
 }
 /// The same, but the sides stay whatever the signs of the duals.
-pub fn Kernel.refresh_in_place(mut k: Kernel) needs { Work, Halt } fails { Lost } {
+pub fn Kernel.refresh_in_place(mut k: Kernel) needs { Work, Halt, Trace, nodelp.room.Grow } fails { Lost } {
     k.refactor()?
     k.compute_duals(false)
     k.compute_primal()
@@ -259,7 +244,7 @@ priv fn add_column(lp: Lp, home: Table<Row, Pos>, mut v: nodelp.desk.Loaded, j: 
     v.nz = nz
 }
 
-pub fn Kernel.compute_primal(mut k: Kernel) needs { Work } {
+pub fn Kernel.compute_primal(mut k: Kernel) needs { Work, nodelp.room.Grow } {
     let v = k.desk.open()
     for q in 0..k.lp.n {
         let j = var(q)
@@ -311,7 +296,7 @@ priv fn Kernel.list_rows(k: Kernel, mut v: nodelp.desk.Loaded) {
 }
 
 /// Solves once more for what the rows are off by, which is the rounding error of `compute_primal`.
-pub fn Kernel.refine_primal(mut k: Kernel) needs { Work } {
+pub fn Kernel.refine_primal(mut k: Kernel) needs { Work, nodelp.room.Grow } {
     let v = k.desk.open()
     for q in 0..k.lp.n {
         let j = var(q)
@@ -346,11 +331,11 @@ pub fn Kernel.refine_primal(mut k: Kernel) needs { Work } {
 
 /// The dual values. With `refine`, solves once more for what the basic variables have left.
 pub fn Kernel.compute_duals(mut k: Kernel, refine: bool) {
-    for q in 0..k.lp.n { k.d.put(var(q), k.c.at(var(q))) }
+    for q in 0..k.lp.n { k.d.put(var(q), k.costs.at(var(q))) }
     for q in 0..k.lp.m {
         let i = row(q)
         let j = k.lp.slack(i)
-        let cost = k.c.at(j)
+        let cost = k.costs.at(j)
         if !k.is_seated(i) {
             k.d.put(j, cost)
             continue
@@ -396,24 +381,24 @@ priv fn Kernel.worst_dual(k: Kernel) -> f64 {
     for q in 0..k.lp.total {
         let j = var(q)
         if k.is_basic(j) { continue }
-        if k.bounds.lo.at(j) == -INF { most = larger(most, k.d.at(j)) }
-        if k.bounds.up.at(j) == INF { most = larger(most, - k.d.at(j)) }
+        if k.bounds.lo(j) == -INF { most = larger(most, k.d.at(j)) }
+        if k.bounds.up(j) == INF { most = larger(most, - k.d.at(j)) }
     }
     most
 }
 priv fn Kernel.reset_place_bounds(mut k: Kernel) {
     for q in 0..k.inv.active {
         let v = k.places.basic.at(pos(q))
-        k.places.lower.put(pos(q), k.bounds.lo.at(v))
-        k.places.upper.put(pos(q), k.bounds.up.at(v))
+        k.places.lower.put(pos(q), k.bounds.lo(v))
+        k.places.upper.put(pos(q), k.bounds.up(v))
     }
     for i in 0..k.lp.m {
         let v = k.lp.slack(row(i))
-        k.places.lower.put(k.lp.home(row(i)), k.bounds.lo.at(v))
-        k.places.upper.put(k.lp.home(row(i)), k.bounds.up.at(v))
+        k.places.lower.put(k.lp.home(row(i)), k.bounds.lo(v))
+        k.places.upper.put(k.lp.home(row(i)), k.bounds.up(v))
     }
 }
-priv fn Kernel.settle_all(mut k: Kernel) needs { Work } {
+priv fn Kernel.settle_all(mut k: Kernel) needs { Work, Limits, nodelp.costs.Shift, nodelp.room.Grow } {
     for q in 0..k.lp.total {
         if k.is_basic(var(q)) { continue }
         let x = k.settle(var(q))
@@ -426,29 +411,20 @@ priv fn Kernel.settle_all(mut k: Kernel) needs { Work } {
 /// Leads from a basis with large wrong signs to one without any, by the LP whose finite bounds are zero and whose
 /// infinite ones are 1 away, or 1000 for a free variable. The bounds, the offset and the cutoff come back
 /// whatever happens.
-priv fn Kernel.phase1(mut k: Kernel, limit: u64) needs { Work, Halt } fails { Lost } {
-    let lo = k.bounds.lo.clone()
-    let up = k.bounds.up.clone()
+priv fn Kernel.phase1(mut k: Kernel, limit: u64) needs { Solve } fails { Lost } {
+    Trace.event(.Phase1)
     let sides = k.side.clone()
     let offset = k.offset
-    let cutoff = k.cutoff
-    for q in 0..k.lp.total {
-        let j = var(q)
-        let below = lo.at(j) == -INF
-        let above = up.at(j) == INF
-        k.bounds.lo.put(j, if !below { 0.0 } else if above { -1000.0 } else { -1.0 })
-        k.bounds.up.put(j, if !above { 0.0 } else if below { 1000.0 } else { 1.0 })
-    }
+    let boxed = k.bounds.close()
     k.offset = 0.0
-    k.cutoff = INF
     k.reset_place_bounds()
-    k.settle_all()
-    let end = try k.weigh_and_solve(limit)
+    let end = provide { Limits.NoCutoff } {
+        k.settle_all()
+        try k.weigh_and_solve(limit)
+    }
 
-    k.bounds.lo = move lo
-    k.bounds.up = move up
+    k.bounds.reopen(move boxed)
     k.offset = offset
-    k.cutoff = cutoff
     for q in 0..k.lp.total {
         if !k.is_basic(var(q)) && sides.at(var(q)) != .Fixed { k.side.put(var(q), sides.at(var(q))) }
     }
@@ -457,20 +433,22 @@ priv fn Kernel.phase1(mut k: Kernel, limit: u64) needs { Work, Halt } fails { Lo
     k.refactor()?
     k.compute_duals(false)
 }
-priv fn Kernel.weigh_and_solve(mut k: Kernel, limit: u64) -> End needs { Work, Halt } fails { Lost } {
+priv fn Kernel.weigh_and_solve(mut k: Kernel, limit: u64) -> End needs { Solve } fails { Lost } {
     k.fresh_weights()?
     k.solve(limit)?
 }
 
 /// Starts from a basis, with new bounds of the columns.
-pub fn Kernel.cold(mut k: Kernel, status: Table<Var, Status>, lower: Vec<f64>, upper: Vec<f64>, limit: u64) needs { Work, Halt } fails { Lost } {
+pub fn Kernel.cold(mut k: Kernel, status: Table<Var, Status>, lower: Vec<nodelp.bounds.Own>, upper: Vec<nodelp.bounds.Own>, limit: u64) needs { Solve } fails { Lost } {
     if Halt.out_of_time() { fail Lost { why: .OutOfTime } }
-    k.keep()
+    let kept = k.keep()
     for q in 0..k.lp.n {
-        if k.bounds.lower[q].to_bits() != lower[q].to_bits() || k.bounds.upper[q].to_bits() != upper[q].to_bits() { k.log_bounds(var(q)) }
-        k.put_bounds(var(q), lower[q], upper[q])
+        let j = var(q)
+        if k.bounds.lower(j).v.to_bits() == lower[q].v.to_bits() && k.bounds.upper(j).v.to_bits() == upper[q].v.to_bits() { continue }
+        let logged = k.log_bounds(j)
+        k.bounds.set(k.lp, move logged, lower[q], upper[q])
     }
-    k.true_costs()
+    k.costs.reset(k.lp)
     let cols: Vec<Var> = []
     let rows: Vec<Row> = []
     let nowhere = k.lp.nowhere()
@@ -495,41 +473,32 @@ pub fn Kernel.cold(mut k: Kernel, status: Table<Var, Status>, lower: Vec<f64>, u
         }
     }
     if cols.len() != rows.len() { fail Lost { why: .BadBasis } }
-    k.factorise(move cols, rows)?
+    k.factorise(kept, move cols, rows)?
     k.compute_duals(false)
     // Phase 1 where HiGHS has it. It keeps the weights
-    let wrong = k.worst_dual() > k.dual_tolerance.sqrt()
+    let wrong = k.worst_dual() > Limits.dual_tolerance().sqrt()
     if wrong { k.phase1(limit)? }
     k.settle_all()
     if !wrong { k.fresh_weights()? }
 }
 
-@inline(always)
-pub fn Kernel.put_bounds(mut k: Kernel, j: Var, l: f64, u: f64) {
-    let s = k.lp.unscale.at(j)
-    k.bounds.lower[j.i] = l
-    k.bounds.upper[j.i] = u
-    k.bounds.lo.put(j, l / s)
-    k.bounds.up.put(j, u / s)
-}
-
 /// New bounds of the columns, by difference with the ones in force.
-pub fn Kernel.set_bounds(mut k: Kernel, lower: Vec<f64>, upper: Vec<f64>) needs { Work } {
+pub fn Kernel.set_bounds(mut k: Kernel, lower: Vec<nodelp.bounds.Own>, upper: Vec<nodelp.bounds.Own>) needs { Work, Limits, nodelp.costs.Shift, nodelp.room.Grow } {
     let v = k.desk.open()
     for q in 0..k.lp.n {
-        if k.bounds.lower[q] == lower[q] && k.bounds.upper[q] == upper[q] { continue }
         let j = var(q)
-        k.log_bounds(j)
+        if k.bounds.lower(j).v == lower[q].v && k.bounds.upper(j).v == upper[q].v { continue }
+        let logged = k.log_bounds(j)
         let was_fixed = !k.is_basic(j) && !k.rows.is_active(j)
-        k.put_bounds(j, lower[q], upper[q])
+        k.bounds.set(k.lp, move logged, lower[q], upper[q])
         if k.is_basic(j) {
             let p = k.place.at(j)
-            k.places.lower.put(p, k.bounds.lo.at(j))
-            k.places.upper.put(p, k.bounds.up.at(j))
+            k.places.lower.put(p, k.bounds.lo(j))
+            k.places.upper.put(p, k.bounds.up(j))
             k.places.check(p)
             continue
         }
-        if was_fixed { k.d.put(j, k.fresh_dual(j, k.c.at(j))) } // PRICE skips fixed columns
+        if was_fixed { k.d.put(j, k.fresh_dual(j, k.costs.at(j))) } // PRICE skips fixed columns
         let to = k.settle(j)
         let dx = to - k.x.at(j)
         k.sync_active(j)
@@ -542,7 +511,7 @@ pub fn Kernel.set_bounds(mut k: Kernel, lower: Vec<f64>, upper: Vec<f64>) needs 
 }
 
 /// Moves the basic variables by the columns loaded in `v`.
-priv fn Kernel.move_primal(mut k: Kernel, move v: nodelp.desk.Loaded) needs { Work } {
+priv fn Kernel.move_primal(mut k: Kernel, move v: nodelp.desk.Loaded) needs { Work, nodelp.room.Grow } {
     if v.nz > 0 {
         ftran(k.inv, mut k.tools, k.lp.cap, mut v, mut k.habits.column)
         k.inv.slacks.subtract(k.lp.plain_sums, mut v)
@@ -560,7 +529,7 @@ priv fn Kernel.fresh_dual(k: Kernel, j: Var, cost: f64) -> f64 {
     let v = cost
     for e in k.lp.start[j.i]..k.lp.start[j.i + 1] {
         let s = k.lp.slack(k.lp.index[e])
-        v += k.lp.value[e] * (k.d.at(s) - k.c.at(s))
+        v += k.lp.value[e] * (k.d.at(s) - k.costs.at(s))
     }
     v
 }
@@ -578,29 +547,23 @@ pub fn Kernel.true_bound(k: Kernel) -> f64 {
         for q in 0..k.lp.total {
             let j = var(q)
             if q < k.lp.n && !k.is_basic(j) && !k.rows.is_active(j) { continue }
-            let d = k.d.at(j) - (k.c.at(j) - k.lp.cost.at(j))
+            let d = k.d.at(j) - (k.costs.at(j) - k.lp.cost.at(j))
             if d.abs() < 1.0e-13 { continue }
-            s += d * (if d > 0.0 { k.bounds.lo.at(j) } else { k.bounds.up.at(j) })
+            s += d * (if d > 0.0 { k.bounds.lo(j) } else { k.bounds.up(j) })
         }
     }
     for q in 0..k.lp.n {
         let j = var(q)
         if !k.is_basic(j) && !k.rows.is_active(j) && k.x.at(j) != 0.0 {
-            s += k.fresh_dual(j, if off { k.lp.cost.at(j) } else { k.c.at(j) }) * k.x.at(j)
+            s += k.fresh_dual(j, if off { k.lp.cost.at(j) } else { k.costs.at(j) }) * k.x.at(j)
         }
     }
     s
 }
 
-priv fn Habits.draw(mut h: Habits) -> f64 {
-    h.random = h.random ^ (h.random << 13)
-    h.random = h.random ^ (h.random >> 7)
-    h.random = h.random ^ (h.random << 17)
-    (h.random >> 11).to_f64() * (1.0 / 9007199254740992.0)
-}
-
-priv fn Kernel.perturb(mut k: Kernel) {
-    k.perturbed = true
+priv fn Kernel.perturb(mut k: Kernel) needs { nodelp.costs.Shift, nodelp.dice.Chance, Trace } {
+    Trace.event(.Perturb)
+    k.costs.leave_true()
     let big = 0.0
     for q in 0..k.lp.n { big = larger(big, k.lp.cost.at(var(q)).abs()) }
     let base = 5.0e-7 * (if big > 100.0 { big.sqrt().sqrt() } else { 1.0 })
@@ -608,8 +571,8 @@ priv fn Kernel.perturb(mut k: Kernel) {
         let j = var(q)
         let s = k.side.at(j)
         if k.is_basic(j) || s == .Fixed || s == .Free { continue }
-        let e = (1.0 + k.lp.cost.at(j).abs()) * base * (1.0 + k.habits.draw()) * (if q < k.lp.n { 1.0 } else { 0.1 })
-        k.c.put(j, k.c.at(j) + s.sign() * e)
+        let e = (1.0 + k.lp.cost.at(j).abs()) * base * (1.0 + k.habits.dice.draw()) * (if q < k.lp.n { 1.0 } else { 0.1 })
+        k.costs.perturb(j, s.sign() * e)
         k.d.put(j, k.d.at(j) + s.sign() * e)
         k.objective += s.sign() * e * k.x.at(j)
     }
@@ -647,7 +610,7 @@ priv fn Kernel.no_way_out(k: Kernel, sg: f64, least: f64, slope: f64, tol: f64) 
         let al = k.row.alpha[q] * sg
         let s = k.side.at(j)
         let a = if s == .Free { al.abs() } else { al * s.sign() }
-        if a > 1.0e-11 && a <= least { room += a * (k.bounds.up.at(j) - k.bounds.lo.at(j)) }
+        if a > 1.0e-11 && a <= least { room += a * (k.bounds.up(j) - k.bounds.lo(j)) }
     }
     slope > tol + room
 }
@@ -664,26 +627,29 @@ priv fn Kernel.put_ray(mut k: Kernel, r: Pos, below: bool, rho: nodelp.desk.Load
     }
 }
 
+/// A position to leave and its true weight. The basis may change: its snapshot is kept.
+priv struct Leaving { r: Pos, weight: f64, kept: nodelp.past.Kept }
+
 /// The position to leave, its true weight, and its row of the inverse in `rho`. A row that was chosen for a weight
 /// far too small goes back to the others.
-priv fn Kernel.choose_leaving(mut k: Kernel, mut rho: nodelp.desk.Loaded) -> Option<(Pos, f64)> needs { Work } {
+priv fn Kernel.choose_leaving(mut k: Kernel, mut rho: nodelp.desk.Loaded) -> Option<Leaving> needs { Work } {
     while k.places.worst() is .Some(r) {
-        k.keep()
+        let kept = k.keep()
         let weight = btran(k.inv, mut k.tools, k.rows, k.place, k.lp.cap, r, mut rho, mut k.habits.row)
         let old = k.places.weight.at(r)
         k.places.weight.put(r, weight)
-        if old >= 0.25 * weight { return .Some((r, weight)) }
+        if old >= 0.25 * weight { return .Some(Leaving { r, weight, kept: move kept }) }
         rho.clear()
     }
     .None
 }
 
 /// Dual simplex from the basis in force, up to `limit` pivots.
-pub fn Kernel.solve(mut k: Kernel, limit: u64) -> End needs { Work, Halt } fails { Lost } {
+pub fn Kernel.solve(mut k: Kernel, limit: u64) -> End needs { Solve } fails { Lost } {
     let it: u64 = 0
     let stall: u64 = 0
     let cleanups: u64 = 0
-    let next_check = k.cutoff
+    let next_check = Limits.cutoff()
     loop {
         if Halt.stopped() { return .Stopped }
         if k.inv.updates.at.len() >= k.max_updates { k.refresh()? }
@@ -699,6 +665,7 @@ pub fn Kernel.solve(mut k: Kernel, limit: u64) -> End needs { Work, Halt } fails
             k.desk.wipe(move rho)
             if k.off_cost() {
                 cleanups += 1
+                Trace.event(.CleanUp)
                 if cleanups > 8 { fail Lost { why: .NoCleanEnd } }
                 if !k.primal(.Signs, 5000)? {
                     stall = 0
@@ -709,7 +676,7 @@ pub fn Kernel.solve(mut k: Kernel, limit: u64) -> End needs { Work, Halt } fails
             if !k.is_finite() { fail Lost { why: .NotFinite } }
             return .Optimal
         }
-        let (r, weight) = leaving
+        let Leaving { r, weight, kept } = move leaving
         let value = k.places.value.at(r)
         let below = value < k.places.lower.at(r)
         let bound = if below { k.places.lower.at(r) } else { k.places.upper.at(r) }
@@ -720,7 +687,7 @@ pub fn Kernel.solve(mut k: Kernel, limit: u64) -> End needs { Work, Halt } fails
         let ups = k.inv.updates.at.len()
         let least = if ups < 10 { 1.0e-9 } else if ups < 20 { 3.0e-8 } else { 1.0e-6 }
         let slope = delta.abs()
-        k.ratio.test(k.row, k.bounds, k.d, k.side, sg, least, k.dual_tolerance, mut slope)
+        k.ratio.test(k.row, k.bounds, k.d, k.side, sg, least, Limits.dual_tolerance(), mut slope)
         if k.ratio.taken.is_empty() || slope > k.places.tolerance.at(r) {
             if k.no_way_out(sg, least, slope, k.places.tolerance.at(r)) {
                 k.pivots += 1
@@ -741,8 +708,7 @@ pub fn Kernel.solve(mut k: Kernel, limit: u64) -> End needs { Work, Halt } fails
             for e in 0..k.row.num { if k.row.var[e] == q { alpha_row = k.row.alpha[e] } }
         }
         if c.dj < 0.0 {
-            k.shifted += k.d.at(q).abs()
-            k.c.put(q, k.c.at(q) - k.d.at(q))
+            k.costs.absorb(q, k.d.at(q))
             k.d.put(q, 0.0)
         }
         let dual_step = k.d.at(q) / alpha_row
@@ -759,7 +725,7 @@ pub fn Kernel.solve(mut k: Kernel, limit: u64) -> End needs { Work, Halt } fails
         if k.objective + gain > next_check {
             let sure = k.true_bound()
             let off = k.off_cost()
-            if sure + (if off { 0.0 } else { gain }) > k.cutoff {
+            if sure + (if off { 0.0 } else { gain }) > Limits.cutoff() {
                 k.pivots += 1
                 k.output(.Some((r, if off { 0.0 } else { dual_step })))
                 k.answer.leaving = if off || dual_step == 0.0 { .None } else { .Some(r) }
@@ -770,7 +736,7 @@ pub fn Kernel.solve(mut k: Kernel, limit: u64) -> End needs { Work, Halt } fails
         }
         if gain <= 1.0e-9 * larger(1.0, k.objective.abs()) {
             stall += 1
-            if stall > 100 && !k.perturbed {
+            if stall > 100 && !k.costs.is_perturbed() {
                 k.desk.wipe(move rho)
                 k.perturb()
                 continue
@@ -797,19 +763,19 @@ pub fn Kernel.solve(mut k: Kernel, limit: u64) -> End needs { Work, Halt } fails
         k.d.put(q, 0.0)
         k.d.put(k.places.basic.at(r), - dual_step)
         let by = (k.places.value.at(r) - bound) / alpha
-        k.pivot(Pivot { r, q, alpha, by, weight, bound, at_lower: below }, move col, move rho)
+        k.pivot(Pivot { r, q, alpha, by, weight, bound, at_lower: below }, kept, move col, move rho)
         k.objective += gain
         k.pivots += 1
     }
 }
 
 /// Moves the variables that the step passes to their other bounds.
-priv fn Kernel.flip(mut k: Kernel, passed: u64) needs { Work } {
+priv fn Kernel.flip(mut k: Kernel, passed: u64) needs { Work, nodelp.room.Grow } {
     let v = k.desk.open()
     for e in 0..passed {
         let c = k.ratio.taken[e]
         let s = k.side.at(c.j)
-        k.x.put(c.j, if s == .AtLower { k.bounds.up.at(c.j) } else { k.bounds.lo.at(c.j) })
+        k.x.put(c.j, if s == .AtLower { k.bounds.up(c.j) } else { k.bounds.lo(c.j) })
         k.side.put(c.j, s.opposite())
         add_column(k.lp, k.home, mut v, c.j, - (s.sign() * c.range))
     }
@@ -828,7 +794,7 @@ pub fn Kernel.move_duals(mut k: Kernel, step: f64) {
 priv struct Pivot { r: Pos, q: Var, alpha: f64, by: f64, weight: f64, bound: f64, at_lower: bool }
 
 /// Values, weights, factor and basis after a pivot. Takes both vectors back.
-pub fn Kernel.pivot(mut k: Kernel, s: Pivot, move col: nodelp.desk.Loaded, move rho: nodelp.desk.Loaded) needs { Work } {
+pub fn Kernel.pivot(mut k: Kernel, s: Pivot, kept: nodelp.past.Kept, move col: nodelp.desk.Loaded, move rho: nodelp.desk.Loaded) needs { Work, nodelp.room.Grow } {
     k.steepest_edge(s, col, move rho)
     let v = k.places.basic.at(s.r)
     let np = k.inv.update(mut k.tools, k.rows, k.place, k.lp.cap, s.r, s.alpha, col)
@@ -839,7 +805,7 @@ pub fn Kernel.pivot(mut k: Kernel, s: Pivot, move col: nodelp.desk.Loaded, move 
     k.desk.wipe(move col)
     k.x.put(v, s.bound)
     k.place.put(v, k.lp.nowhere())
-    k.side.put(v, if k.bounds.lo.at(v) == k.bounds.up.at(v) { Side.Fixed } else if s.at_lower { Side.AtLower } else { Side.AtUpper })
+    k.side.put(v, if k.bounds.lo(v) == k.bounds.up(v) { Side.Fixed } else if s.at_lower { Side.AtLower } else { Side.AtUpper })
     k.seat(np, s.q)
     k.side.put(s.q, .Fixed)
     k.places.value.put(np, k.x.at(s.q) + s.by)
@@ -851,7 +817,7 @@ pub fn Kernel.pivot(mut k: Kernel, s: Pivot, move col: nodelp.desk.Loaded, move 
 }
 
 /// The steepest-edge solve on rho, on the slack rows only where the entering column has an entry, and then the step.
-priv fn Kernel.steepest_edge(mut k: Kernel, s: Pivot, col: nodelp.desk.Loaded, move rho: nodelp.desk.Loaded) needs { Work } {
+priv fn Kernel.steepest_edge(mut k: Kernel, s: Pivot, col: nodelp.desk.Loaded, move rho: nodelp.desk.Loaded) needs { Work, nodelp.room.Grow } {
     let tau = move rho
     let dense = k.inv.factor.is_dense(k.habits.edge)
     ftran(k.inv, mut k.tools, k.lp.cap, mut tau, mut k.habits.edge)
@@ -926,7 +892,7 @@ priv fn Kernel.slack_entries(k: Kernel, v: nodelp.desk.Loaded, enough: u64) -> u
 /// Whether a double holds all values and reduced costs.
 pub fn Kernel.is_finite(k: Kernel) -> bool {
     for q in 0..k.lp.total {
-        if !(k.answer.value.at(var(q)).abs() < INF) || !(k.d.at(var(q)).abs() < INF) { return false }
+        if !(k.answer.value.at(var(q)).v.abs() < INF) || !(k.d.at(var(q)).abs() < INF) { return false }
     }
     true
 }
@@ -934,17 +900,17 @@ pub fn Kernel.is_finite(k: Kernel) -> bool {
 /// Values, activities and row duals in the units of the LP. A cutoff counts the last dual step.
 pub fn Kernel.output(mut k: Kernel, cut: Option<(Pos, f64)>) {
     let n = k.lp.n
-    for q in 0..n { k.answer.value.put(var(q), k.x.at(var(q)) * k.lp.unscale.at(var(q))) }
+    for q in 0..n { k.answer.value.put(var(q), k.lp.to_own(var(q), k.x.at(var(q)))) }
     for q in 0..k.lp.m {
         let i = row(q)
         let j = k.lp.slack(i)
         let x = if k.is_seated(i) { k.places.value.at(k.lp.home(i)) } else { k.x.at(j) }
-        k.answer.value.put(j, x * k.lp.unscale.at(j))
+        k.answer.value.put(j, k.lp.to_own(j, x))
         k.answer.dual.put(j, - k.d.at(j) * k.lp.row_scale.at(i))
     }
     for q in 0..k.inv.active {
         let v = k.places.basic.at(pos(q))
-        k.answer.value.put(v, k.places.value.at(pos(q)) * k.lp.unscale.at(v))
+        k.answer.value.put(v, k.lp.to_own(v, k.places.value.at(pos(q))))
     }
     if cut is .Some(last) {
         let (r, step) = last
@@ -958,7 +924,7 @@ pub fn Kernel.output(mut k: Kernel, cut: Option<(Pos, f64)>) {
     if k.off_cost() {
         for q in 0..k.lp.m {
             let j = k.lp.slack(row(q))
-            k.answer.dual.put(j, k.answer.dual.at(j) + (k.c.at(j) - k.lp.cost.at(j)) * k.lp.row_scale.at(row(q)))
+            k.answer.dual.put(j, k.answer.dual.at(j) + (k.costs.at(j) - k.lp.cost.at(j)) * k.lp.row_scale.at(row(q)))
         }
     }
 }

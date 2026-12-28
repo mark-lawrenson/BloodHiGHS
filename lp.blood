@@ -44,14 +44,6 @@ pub fn Lp.home(lp: Lp, i: Row) -> Pos { Pos { i: lp.cap.to_u32() + i.i } }
 @inline(always)
 pub fn Lp.nowhere(lp: Lp) -> Pos { Pos { i: lp.cap.to_u32() - 1 } }
 
-/// Bounds of all variables in scaled units, and those of the columns as they were given.
-pub struct Bounds {
-    pub lo: Table<Var, f64>
-    pub up: Table<Var, f64>
-    pub lower: Vec<f64>
-    pub upper: Vec<f64>
-}
-
 /// The power of two that is nearest to v on a log scale.
 pub fn nearest_power(v: f64) -> f64 {
     let one: u64 = 1 << 52
@@ -110,7 +102,7 @@ priv fn new_scales(q: Model) -> (Vec<f64>, Vec<f64>) {
     (move col, move rows)
 }
 
-pub fn Lp.scaled(q: Model, max_updates: u64) -> (Lp, Bounds) {
+pub fn Lp.scaled(q: Model, max_updates: u64) -> (Lp, nodelp.bounds.Bounds) {
     let (col, rows) = new_scales(q)
     let total = q.n + q.m
     let value = Vec.filled<f64>(q.value.len(), 0.0)
@@ -162,6 +154,6 @@ pub fn Lp.scaled(q: Model, max_updates: u64) -> (Lp, Bounds) {
         tolerance: Table.of(move tolerance), least: Table.of(move least), offset: q.offset,
         plain_sums: entry > 1.0e-19,
     }
-    let bounds = Bounds { lo: Table.of(move lo), up: Table.of(move up), lower: q.lower.clone(), upper: q.upper.clone() }
+    let bounds = nodelp.bounds.Bounds.new(lo, up, q.lower, q.upper)
     (move lp, move bounds)
 }

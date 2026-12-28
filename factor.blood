@@ -32,8 +32,8 @@ pub struct Factor {
 pub struct SlackPart {
     pub start: Table<Pos, u32>
     pub end: Table<Pos, u32>
-    pub at: Vec<Pos>
-    pub val: Vec<f64>
+    pub at: nodelp.room.Stack<Pos>
+    pub val: nodelp.room.Stack<f64>
     /// The position of an entry's column, as factorised.
     pub col: Vec<Pos>
 }
@@ -44,18 +44,18 @@ priv struct Undo { start: u32, end: u32, stop: u32 }
 
 /// Product-form updates since the factorisation. They are only appended, so going back is a truncation.
 pub struct Updates {
-    pub at: Vec<Pos>
-    pub start: Vec<u32>
-    pub pos: Vec<Pos>
-    pub val: Vec<f64>
-    pub inverse: Vec<f64>
+    pub at: nodelp.room.Stack<Pos>
+    pub start: nodelp.room.Stack<u32>
+    pub pos: nodelp.room.Stack<Pos>
+    pub val: nodelp.room.Stack<f64>
+    pub inverse: nodelp.room.Stack<f64>
     /// Whether the update brought a row into the active part, which then has a short row list.
-    pub joined: Vec<bool>
-    pub row_start: Vec<u32>
-    pub row_pos: Vec<Pos>
-    pub row_val: Vec<f64>
-    priv row_place: Vec<u32>
-    priv undo: Vec<Undo>
+    pub joined: nodelp.room.Stack<bool>
+    pub row_start: nodelp.room.Stack<u32>
+    pub row_pos: nodelp.room.Stack<Pos>
+    pub row_val: nodelp.room.Stack<f64>
+    priv row_place: nodelp.room.Stack<u32>
+    priv undo: nodelp.room.Stack<Undo>
 }
 
 /// The inverse of a basis: factor, updates, slack part, and the row of each position.
@@ -73,13 +73,16 @@ pub fn Factor.empty() -> Factor {
         urs: [0], uri: [], urv: [], l_cols: [0], l_rows: [0], l_stream: [], u_stream: [] }
 }
 pub fn Updates.none() -> Updates {
-    Updates { at: [], start: [0], pos: [], val: [], inverse: [], joined: [], row_start: [0], row_pos: [], row_val: [], row_place: [], undo: [] }
+    let none: Vec<u32> = [0]
+    Updates { at: nodelp.room.Stack.of([]), start: nodelp.room.Stack.of(none.clone()), pos: nodelp.room.Stack.of([]), val: nodelp.room.Stack.of([]),
+        inverse: nodelp.room.Stack.of([]), joined: nodelp.room.Stack.of([]), row_start: nodelp.room.Stack.of(none.clone()), row_pos: nodelp.room.Stack.of([]),
+        row_val: nodelp.room.Stack.of([]), row_place: nodelp.room.Stack.of([]), undo: nodelp.room.Stack.of([]) }
 }
 pub fn Inverse.of_slacks(lp: Lp) -> Inverse {
     let row_of: Table<Pos, Row> = Table.filled(lp.cap + lp.m, Row { i: 0 })
     for i in 0..lp.m { row_of.put(lp.home(row(i)), row(i)) }
     Inverse { factor: Factor.empty(), updates: Updates.none(),
-        slacks: SlackPart { start: Table.filled<Pos, u32>(lp.cap, 0), end: Table.filled<Pos, u32>(lp.cap, 0), at: [], val: [], col: [] },
+        slacks: SlackPart { start: Table.filled<Pos, u32>(lp.cap, 0), end: Table.filled<Pos, u32>(lp.cap, 0), at: nodelp.room.Stack.of([]), val: nodelp.room.Stack.of([]), col: [] },
         row_of: move row_of, active: 0 }
 }
 
@@ -135,7 +138,7 @@ pub fn Inverse.of_pivots(lp: Lp, move p: Pivots) -> Inverse {
             uv: move u_val, lrs: move lrs, lri: move lri, lrv: move lrv, urs: move urs, uri: move uri, urv: move urv,
             l_cols: move l_cols, l_rows: move l_rows, l_stream: move l_stream, u_stream: move u_stream },
         updates: Updates.none(),
-        slacks: SlackPart { start: move start, end: move end, at: move s_pos, val: move s_val, col: move col },
+        slacks: SlackPart { start: move start, end: move end, at: nodelp.room.Stack.of(move s_pos), val: nodelp.room.Stack.of(move s_val), col: move col },
         row_of: move row_of, active: k,
     }
 }
@@ -171,7 +174,7 @@ priv struct Packed {
     slot_of: Table<Pos, u32>
     pos_of: Vec<Pos>
     num_slots: u64
-    val: Vec<f64>
+    val: nodelp.room.Stack<f64>
     /// Zero between solves.
     sums: Vec<f64>
 }
@@ -191,7 +194,7 @@ pub fn Tools.new(lp: Lp, max_updates: u64) -> Tools {
     let stride = (max_updates + 7) / 8 * 8
     Tools {
         bits: Vec.filled<u64>(lp.cap / 64 + 2, 0), bits2: Vec.filled<u64>(lp.cap / 64 + 2, 0),
-        packed: Packed { cols: [], slot_of: Table.filled<Pos, u32>(lp.cap, 0), pos_of: Vec.filled(lp.cap + 1, Pos { i: 0 }), num_slots: 1, val: [], sums: Vec.filled<f64>(lp.cap + 16, 0.0) },
+        packed: Packed { cols: [], slot_of: Table.filled<Pos, u32>(lp.cap, 0), pos_of: Vec.filled(lp.cap + 1, Pos { i: 0 }), num_slots: 1, val: nodelp.room.Stack.of([]), sums: Vec.filled<f64>(lp.cap + 16, 0.0) },
         eta: Vec.filled<f64>(lp.cap * stride, 0.0), stride, sums: Vec.filled<f64>(stride + 8, 0.0),
     }
 }
@@ -210,24 +213,24 @@ pub fn Tools.forget(mut t: Tools, inv: Inverse, keep: u64) {
     let stride = t.stride
     let at = inv.updates.pos.view_of()
     for e in keep..inv.updates.at.len() {
-        for p in at[inv.updates.start[e].to_u64()..inv.updates.start[e + 1].to_u64()] { eta[p.at() * stride + e] = 0.0 }
+        for p in at[inv.updates.start.at(e).to_u64()..inv.updates.start.at(e + 1).to_u64()] { eta[p.at() * stride + e] = 0.0 }
     }
 }
 /// Copies the updates of an inverse that has come back.
 pub fn Tools.recall(mut t: Tools, inv: Inverse) {
     for e in 0..inv.updates.at.len() {
-        for q in inv.updates.start[e]..inv.updates.start[e + 1] { t.eta[inv.updates.pos[q].at() * t.stride + e] = inv.updates.val[q] }
+        for q in inv.updates.start.at(e).to_u64()..inv.updates.start.at(e + 1).to_u64() { t.eta[inv.updates.pos.at(q).at() * t.stride + e] = inv.updates.val.at(q) }
     }
 }
 
-priv fn Packed.catch_up(mut c: Packed, u: Updates) {
+priv fn Packed.catch_up(mut c: Packed, u: Updates) needs { nodelp.room.Grow } {
     let end = if c.cols.len() > 0 { c.cols[c.cols.len() - 1].end } else { 0 }
     for e in c.cols.len()..u.at.len() {
         let first = end.to_u64()
-        let slot = c.slot_of.at(u.at[e])
-        let entries = (u.start[e + 1] - u.start[e]).to_u64()
+        let slot = c.slot_of.at(u.at.at(e))
+        let entries = (u.start.at(e + 1) - u.start.at(e)).to_u64()
         let most = first + c.num_slots + entries + 8
-        grow(mut c.val, most, 0.0)
+        c.val.extend_to(most, 0.0)
         let num = c.num_slots
         let v = c.val.view_of_mut()
         let slot_of = c.slot_of.all_mut()
@@ -235,7 +238,7 @@ priv fn Packed.catch_up(mut c: Packed, u: Updates) {
         let at = u.pos.view_of()
         let val = u.val.view_of()
         zero(mut v[first..most])
-        for q in u.start[e]..u.start[e + 1] {
+        for q in u.start.at(e).to_u64()..u.start.at(e + 1).to_u64() {
             let p = at[q]
             let s = slot_of[p.i]
             if s == 0 {
@@ -248,7 +251,7 @@ priv fn Packed.catch_up(mut c: Packed, u: Updates) {
         }
         c.num_slots = num
         if 4 * entries >= num { end += ((num.to_u32() + 7) / 8) * 8 }
-        c.cols.push(PackedColumn { inverse: u.inverse[e], at: u.at[e], slot, row_from: u.row_start[e], row_to: u.row_start[e + 1],
+        c.cols.push(PackedColumn { inverse: u.inverse.at(e), at: u.at.at(e), slot, row_from: u.row_start.at(e), row_to: u.row_start.at(e + 1),
             slots: num.to_u32(), first: first.to_u32(), end })
     }
 }
@@ -264,7 +267,7 @@ priv fn add_scaled(mut y: [f64], v: [f64], x: f64) {
 }
 
 /// Applies all updates to `a`. The terms of a row are summed up and subtracted at once.
-priv fn Packed.apply(mut c: Packed, u: Updates, mut a: [f64]) {
+priv fn Packed.apply(mut c: Packed, u: Updates, mut a: [f64]) needs { nodelp.room.Grow } {
     c.catch_up(u)
     let s = c.sums.view_of_mut()
     let cols = c.cols.view_of()
@@ -288,7 +291,7 @@ priv fn Packed.apply(mut c: Packed, u: Updates, mut a: [f64]) {
             let n = (q.end - q.first).to_u64()
             add_scaled(mut s[0..n], val[q.first.to_u64()..q.end.to_u64()], x)
         } else {
-            for r in u.start[e]..u.start[e + 1] { s[slot_of[u.pos[r].i]] += u.val[r] * x }
+            for r in u.start.at(e).to_u64()..u.start.at(e + 1).to_u64() { s[slot_of[u.pos.at(r).i]] += u.val.at(r) * x }
         }
     }
     for k in 1..c.num_slots {
@@ -346,7 +349,7 @@ priv fn subtract(mut a: [f64], stream: [Entry]) {
 
 /// Solves B x = v on the active positions, in place. The slack rows that `v` was loaded with are listed in
 /// `touched`, and `seen` is the running density of such results.
-pub fn ftran(inv: Inverse, mut t: Tools, cap: u64, mut v: nodelp.desk.Loaded, mut seen: f64) needs { Work } {
+pub fn ftran(inv: Inverse, mut t: Tools, cap: u64, mut v: nodelp.desk.Loaded, mut seen: f64) needs { Work, nodelp.room.Grow } {
     let f = inv.factor
     let k0 = f.size
     let dense = f.is_dense(seen)
@@ -490,8 +493,8 @@ priv fn apply_sparse(u: Updates, mut a: [f64], mut ix: [Pos], listed: u64, dense
     for e in 0..ats.len() {
         let r = ats[e]
         let x = a[r.i]
-        if u.joined[e] {
-            for q in u.row_start[e]..u.row_start[e + 1] { x -= u.row_val[q] * a[u.row_pos[q].i] }
+        if u.joined.at(e) {
+            for q in u.row_start.at(e).to_u64()..u.row_start.at(e + 1).to_u64() { x -= u.row_val.at(q) * a[u.row_pos.at(q).i] }
             if x.abs() <= TINY {
                 a[r.i] = 0.0
                 continue
@@ -503,7 +506,7 @@ priv fn apply_sparse(u: Updates, mut a: [f64], mut ix: [Pos], listed: u64, dense
         } else if x.abs() <= TINY {
             continue
         }
-        x *= u.inverse[e]
+        x *= u.inverse.at(e)
         a[r.i] = x
         if dense {
             for q in start[e]..start[e + 1] { a[at[q].i] -= val[q] * x }
@@ -689,12 +692,12 @@ priv fn btran_updates(inv: Inverse, mut t: Tools, rows: RowLists, place: Table<V
     let e = num
     while e > 0 {
         e -= 1
-        let r = u.at[e]
+        let r = u.at.at(e)
         let before = (e + 7) / 8 * 8
         let old = a[r.i]
         let s = g[e]
         if old == 0.0 && s == 0.0 { continue }
-        let new = (old - s) * u.inverse[e]
+        let new = (old - s) * u.inverse.at(e)
         if new.abs() <= TINY { new = 0.0 }
         if old == 0.0 {
             ix[nk] = r
@@ -703,10 +706,10 @@ priv fn btran_updates(inv: Inverse, mut t: Tools, rows: RowLists, place: Table<V
         a[r.i] = marked(new)
         let at = r.at() * stride
         add_scaled(mut g[0..before], eta[at..at + before], new - old)
-        if u.joined[e] && new != 0.0 {
-            for q in u.row_start[e]..u.row_start[e + 1] {
-                let l = u.row_pos[q]
-                let dv = - u.row_val[q] * new
+        if u.joined.at(e) && new != 0.0 {
+            for q in u.row_start.at(e).to_u64()..u.row_start.at(e + 1).to_u64() {
+                let l = u.row_pos.at(q)
+                let dv = - u.row_val.at(q) * new
                 let was = a[l.i]
                 if was == 0.0 {
                     ix[nk] = l
@@ -724,7 +727,7 @@ priv fn btran_updates(inv: Inverse, mut t: Tools, rows: RowLists, place: Table<V
 
 /// Appends the update by which the variable at `r` gives way to the one whose column is `v`. Returns the
 /// position of the new variable.
-pub fn Inverse.update(mut inv: Inverse, mut t: Tools, rows: RowLists, place: Table<Var, Pos>, cap: u64, r: Pos, alpha: f64, v: nodelp.desk.Loaded) -> Pos {
+pub fn Inverse.update(mut inv: Inverse, mut t: Tools, rows: RowLists, place: Table<Var, Pos>, cap: u64, r: Pos, alpha: f64, v: nodelp.desk.Loaded) -> Pos needs { nodelp.room.Grow } {
     let e = inv.updates.at.len()
     let np = r
     let stop = inv.slacks.at.len().to_u32()
@@ -772,7 +775,7 @@ priv fn SlackPart.drop_entry(mut s: SlackPart, l: Pos, r: Pos) -> u32 {
     s.end.put(l, last)
     let q = s.start.at(l)
     while q <= last {
-        if s.at[q] == r {
+        if s.at.at(q.to_u64()) == r {
             s.at.swap(q.to_u64(), last.to_u64())
             s.val.swap(q.to_u64(), last.to_u64())
             return q
@@ -783,7 +786,7 @@ priv fn SlackPart.drop_entry(mut s: SlackPart, l: Pos, r: Pos) -> u32 {
 }
 
 /// The slack-row entries of the variable `j`, which has entered at `p`.
-pub fn Inverse.add_column(mut inv: Inverse, lp: Lp, home: Table<Row, Pos>, p: Pos, j: Var) {
+pub fn Inverse.add_column(mut inv: Inverse, lp: Lp, home: Table<Row, Pos>, p: Pos, j: Var) needs { nodelp.room.Grow } {
     inv.slacks.start.put(p, inv.slacks.at.len().to_u32())
     if j.at() < lp.n {
         for k in lp.start[j.i]..lp.start[j.i + 1] {
@@ -804,31 +807,31 @@ pub fn Inverse.rewind(mut inv: Inverse, mut t: Tools, lp: Lp, mut home: Table<Ro
     let e = inv.updates.at.len()
     while e > keep {
         e -= 1
-        let np = inv.updates.at[e]
-        let undo = inv.updates.undo[e]
+        let np = inv.updates.at.at(e)
+        let undo = inv.updates.undo.at(e)
         inv.slacks.start.put(np, undo.start)
         inv.slacks.end.put(np, undo.end)
         inv.slacks.at.truncate(undo.stop.to_u64())
         inv.slacks.val.truncate(undo.stop.to_u64())
-        if inv.updates.joined[e] {
+        if inv.updates.joined.at(e) {
             let i = inv.row_of.at(np)
             home.put(i, lp.home(i))
             inv.active -= 1
-            let q = inv.updates.row_start[e + 1]
-            while q > inv.updates.row_start[e] {
+            let q = inv.updates.row_start.at(e + 1).to_u64()
+            while q > inv.updates.row_start.at(e).to_u64() {
                 q -= 1
-                let l = inv.updates.row_pos[q]
+                let l = inv.updates.row_pos.at(q)
                 let last = inv.slacks.end.at(l)
                 inv.slacks.end.put(l, last + 1)
                 if order {
-                    inv.slacks.at.swap(inv.updates.row_place[q].to_u64(), last.to_u64())
-                    inv.slacks.val.swap(inv.updates.row_place[q].to_u64(), last.to_u64())
+                    inv.slacks.at.swap(inv.updates.row_place.at(q).to_u64(), last.to_u64())
+                    inv.slacks.val.swap(inv.updates.row_place.at(q).to_u64(), last.to_u64())
                 }
             }
         }
     }
-    let entries = inv.updates.start[keep].to_u64()
-    let row_entries = inv.updates.row_start[keep].to_u64()
+    let entries = inv.updates.start.at(keep).to_u64()
+    let row_entries = inv.updates.row_start.at(keep).to_u64()
     inv.updates.at.truncate(keep)
     inv.updates.start.truncate(keep + 1)
     inv.updates.pos.truncate(entries)
@@ -849,12 +852,12 @@ pub fn solve_duals(inv: Inverse, mut y: [f64]) {
     let e = u.at.len()
     while e > 0 {
         e -= 1
-        let s = y[u.at[e].i]
-        for q in u.start[e]..u.start[e + 1] { s -= u.val[q] * y[u.pos[q].i] }
-        s *= u.inverse[e]
-        y[u.at[e].i] = s
-        if u.joined[e] {
-            for q in u.row_start[e]..u.row_start[e + 1] { y[u.row_pos[q].i] -= u.row_val[q] * s }
+        let s = y[u.at.at(e).i]
+        for q in u.start.at(e).to_u64()..u.start.at(e + 1).to_u64() { s -= u.val.at(q) * y[u.pos.at(q).i] }
+        s *= u.inverse.at(e)
+        y[u.at.at(e).i] = s
+        if u.joined.at(e) {
+            for q in u.row_start.at(e).to_u64()..u.row_start.at(e + 1).to_u64() { y[u.row_pos.at(q).i] -= u.row_val.at(q) * s }
         }
     }
     for t in 0..f.size {
@@ -916,7 +919,7 @@ pub fn SlackPart.sums(s: SlackPart, u: Updates, k0: u64, active: u64, mut bits: 
         return
     }
     let b = bits.view_of_mut()
-    for r in u.at { if r.at() < k0 { set_bit(mut b, r) } }
+    for r in u.at.view_of() { if r.at() < k0 { set_bit(mut b, r) } }
     let p: u64 = 0
     for w in 0..(k0 >> 6) + 1 {
         while b[w] != 0 {

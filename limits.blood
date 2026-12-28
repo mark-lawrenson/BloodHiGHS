@@ -1,0 +1,58 @@
+namespace nodelp
+
+/// A tolerance that makes sense: a typing slip such as 1e7 for 1e-7 doesn't get into a solve.
+pub type Tolerance = f64 where self > 0.0 && self < 1.0e-3
+
+/// What a solve is held to. These are no fields that someone has to put back: a scope provides other ones, and at its
+/// end, however it ends, the ones outside are in force again.
+pub service Limits {
+    /// How far a dual value may have the wrong sign, in scaled units.
+    fn dual_tolerance() -> f64;
+    /// The objective beyond which nobody wants the answer.
+    fn cutoff() -> f64;
+}
+pub layer Limits.Usual(cutoff: f64): Limits {
+    @inline(always)
+    fn dual_tolerance() -> f64 { 1.0e-7 }
+    @inline(always)
+    fn cutoff() -> f64 { cutoff }
+}
+/// For an auxiliary LP, whose objective has nothing to do with the cutoff.
+pub layer Limits.NoCutoff: Limits needs { Limits } {
+    @inline(always)
+    fn cutoff() -> f64 { INF }
+    ..
+}
+/// To the end of the LP, with another tolerance.
+pub layer Limits.Sharp(tolerance: Tolerance): Limits {
+    @inline(always)
+    fn dual_tolerance() -> f64 { tolerance }
+    @inline(always)
+    fn cutoff() -> f64 { INF }
+}
+
+/// What a log may hear of. The kernel can't print: its package has no such capability.
+@derive(Copy, Eq, Show)
+pub enum Event {
+    Refactor { updates: u64 }
+    Perturb
+    Phase1
+    /// Optimal for moved costs: the primal simplex cleans up.
+    CleanUp
+}
+pub service Trace {
+    fn event(e: Event) -> ();
+}
+pub layer Trace.Off: Trace {
+    @inline(always)
+    fn event(e: Event) -> () { }
+}
+priv fn one_more(n: std.sync.Atomic<u64>) { let _ = n.fetch_add(1, .Relaxed) }
+pub layer Trace.Count(events: view std.sync.Atomic<u64>): Trace {
+    fn event(e: Event) -> () { one_more(events) }
+}
+
+/// All that a solve may do beside changing its kernel.
+pub bundle Solve = { Work, Halt, Limits, Trace, nodelp.costs.Shift, nodelp.dice.Chance, nodelp.room.Grow }
+/// Layers for a solve that only its kernel shows. It still wants its `Limits`.
+pub bundle Silent = { Work.Off, Halt.Never, Trace.Off, nodelp.costs.Shift.Quiet, nodelp.dice.Chance.Seeded, nodelp.room.Grow.Freely }

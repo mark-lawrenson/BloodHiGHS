@@ -11,12 +11,12 @@ pub enum Goal {
 }
 
 /// What the dual value of `j` costs if it has the wrong sign, or zero.
-priv fn Kernel.cost_of(k: Kernel, goal: Goal, j: Var) -> f64 {
+priv fn Kernel.cost_of(k: Kernel, goal: Goal, j: Var) -> f64 needs { Limits } {
     let s = k.side.at(j)
     let v = if s == .Free { k.d.at(j).abs() } else { - k.d.at(j) * s.sign() }
-    let .Cost { room, tolerance, endless } = goal else { return if v > k.dual_tolerance { v } else { 0.0 } }
+    let .Cost { room, tolerance, endless } = goal else { return if v > Limits.dual_tolerance() { v } else { 0.0 } }
     if !(v > 0.0) { return 0.0 }
-    let range = k.bounds.up.at(j) - k.bounds.lo.at(j)
+    let range = k.bounds.up(j) - k.bounds.lo(j)
     let unit = k.lp.unscale.at(j).abs()
     if range < INF {
         let over = v / (5.0 * tolerance * unit)
@@ -29,7 +29,7 @@ priv fn Kernel.cost_of(k: Kernel, goal: Goal, j: Var) -> f64 {
         let i = j.at() - k.lp.n
         for e in k.rows.start[i]..k.rows.start[i + 1] {
             let c = k.rows.col[e]
-            let width = k.bounds.up.at(c) - k.bounds.lo.at(c)
+            let width = k.bounds.up(c) - k.bounds.lo(c)
             let a = k.rows.val[e].abs()
             let most = if width < INF { 5.0 * tolerance } else { endless }
             size += a * (if width < INF { width } else { 1.0 })
@@ -41,11 +41,9 @@ priv fn Kernel.cost_of(k: Kernel, goal: Goal, j: Var) -> f64 {
 
 /// Removes cost shifts from an optimal basis. Returns true if it is optimal for the true costs, and false if the
 /// dual simplex has to go on.
-pub fn Kernel.primal(mut k: Kernel, goal: Goal, limit: u64) -> bool needs { Work, Halt } fails { Lost } {
-    k.keep()
-    k.c.copy_from(k.lp.cost)
-    k.perturbed = false
-    k.shifted = 0.0
+pub fn Kernel.primal(mut k: Kernel, goal: Goal, limit: u64) -> bool needs { Solve } fails { Lost } {
+    let kept = k.keep()
+    k.costs.reset(k.lp)
     k.compute_duals(goal is .Cost { .. })
     for it in 0..limit {
         if Halt.stopped() { return false } // solve() ends then
@@ -86,7 +84,7 @@ pub fn Kernel.primal(mut k: Kernel, goal: Goal, limit: u64) -> bool needs { Work
         k.inv.slacks.subtract(k.lp.plain_sums, mut col)
         pack(mut col)
         let block = k.blocking(col, dir)
-        let range = k.bounds.up.at(q) - k.bounds.lo.at(q)
+        let range = k.bounds.up(q) - k.bounds.lo(q)
         let step = match block { .Some(b) => b.step, .None => INF }
         if step == INF && !(range < INF) { // a ray, even if it meets a row
             k.desk.wipe(move col)
@@ -99,7 +97,7 @@ pub fn Kernel.primal(mut k: Kernel, goal: Goal, limit: u64) -> bool needs { Work
                 k.places.check(p)
             }
             let s = k.side.at(q)
-            k.x.put(q, if s == .AtLower { k.bounds.up.at(q) } else { k.bounds.lo.at(q) })
+            k.x.put(q, if s == .AtLower { k.bounds.up(q) } else { k.bounds.lo(q) })
             k.side.put(q, s.opposite())
             k.desk.wipe(move col)
             continue
@@ -113,7 +111,7 @@ pub fn Kernel.primal(mut k: Kernel, goal: Goal, limit: u64) -> bool needs { Work
         k.d.put(q, 0.0)
         k.d.put(k.places.basic.at(b.p), - dual_step)
         let bound = if b.low { k.places.lower.at(b.p) } else { k.places.upper.at(b.p) }
-        k.pivot(Pivot { r: b.p, q, alpha: b.alpha, by: dir * step, weight, bound, at_lower: b.low }, move col, move rho)
+        k.pivot(Pivot { r: b.p, q, alpha: b.alpha, by: dir * step, weight, bound, at_lower: b.low }, kept, move col, move rho)
         k.pivots += 1
         if k.places.worst() is .Some(_) {
             for i in 0..k.lp.total {
@@ -161,7 +159,7 @@ priv fn Kernel.blocking(k: Kernel, col: nodelp.desk.Loaded, dir: f64) -> Option<
 }
 
 /// Goes on from an optimal basis until the dual values of the wrong sign cost the bound no more than `goal` allows.
-pub fn Kernel.sharpen(mut k: Kernel, goal: Goal, most: u64) -> End needs { Work, Halt } fails { Lost } {
+pub fn Kernel.sharpen(mut k: Kernel, goal: Goal, most: u64) -> End needs { Solve } fails { Lost } {
     let end = k.pivots + most
     k.refresh_in_place()?
     k.refine_primal()
@@ -193,15 +191,9 @@ pub fn Kernel.sharpen(mut k: Kernel, goal: Goal, most: u64) -> End needs { Work,
 
 /// The same for a cutoff: on with a small tolerance to the end of the LP, since duals that reach the cutoff didn't
 /// prove it.
-pub fn Kernel.sharpen_dual(mut k: Kernel, tolerance: f64, most: u64) -> End needs { Work, Halt } fails { Lost } {
-    let usual = k.dual_tolerance
-    let limit = k.cutoff
-    k.dual_tolerance = tolerance
-    k.cutoff = INF
-    let fresh = try k.refresh()
-    let end: Result<End, Lost> = if fresh is .Ok(_) { try k.solve(most) } else { .Ok(.IterationLimit) }
-    k.dual_tolerance = usual
-    k.cutoff = limit
-    fresh?
-    match end { .Ok(e) => e, .Err(_) => .IterationLimit }
+pub fn Kernel.sharpen_dual(mut k: Kernel, tolerance: Tolerance, most: u64) -> End needs { Solve } fails { Lost } {
+    provide { Limits.Sharp(tolerance) } {
+        k.refresh()?
+        k.solve(most) catch { Lost { .. } => End.IterationLimit }
+    }
 }

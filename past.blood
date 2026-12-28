@@ -1,0 +1,152 @@
+namespace nodelp.past
+
+/// The state of a basis. Bounds follow from the changes since, and the seated slacks from the factor.
+pub struct Saved {
+    pub place: nodelp.Table<nodelp.Var, nodelp.Pos>
+    pub basic: Vec<nodelp.Var>
+    pub side: nodelp.Table<nodelp.Var, nodelp.Side>
+    pub x: nodelp.Table<nodelp.Var, f64>
+    pub d: nodelp.Table<nodelp.Var, f64>
+    /// Of the active positions, then of the slack rows.
+    pub weight: Vec<f64>
+}
+/// What a snapshot notes at once.
+@derive(Copy)
+pub struct Note {
+    pub updates: u64
+    pub active: u64
+    pub feasible: bool
+    pub objective: f64
+    pub habits: nodelp.Habits
+}
+priv struct Snap {
+    serial: u64
+    version: u64
+    note: Note
+    is_basic: Vec<bool>
+    /// A new snapshot is only a mark. The state is copied when it is about to change.
+    saved: Option<Saved>
+    journal: nodelp.bounds.Journal
+}
+priv struct Stored { version: u64, inv: nodelp.Inverse }
+
+/// Snapshots of the search path, with the factors that they need.
+pub struct History {
+    pub max: u64
+    priv snaps: Vec<Snap>
+    priv store: Vec<Stored>
+    priv version: u64
+    priv versions: u64
+    priv serials: u64
+    /// Takes the changes that no snapshot asks for, and forgets them.
+    priv nowhere: nodelp.bounds.Journal
+}
+
+/// Names a snapshot. It goes stale when the kernel returns to an earlier one, and is refused then.
+@derive(Copy, Eq, Show)
+pub struct Mark { priv at: u64, priv serial: u64 }
+@inline(always)
+pub fn Mark.serial_of(m: Mark) -> u64 { m.serial }
+
+/// Says that the last snapshot has its copy, so that the basis, the duals and the weights may change. Whatever changes
+/// them asks for it, and only the history issues it.
+pub struct Kept { priv ok: bool }
+
+/// The state of a snapshot while the kernel copies it. It is linear: it has to go back, whatever fails in between.
+pub linear struct Loan { priv at: u64, priv saved: Saved, priv note: Note, priv version: u64 }
+
+pub fn History.new(max: u64) -> History { History { max, snaps: [], store: [], version: 0, versions: 0, serials: 0, nowhere: nodelp.bounds.Journal.new() } }
+pub fn History.continue_from(mut h: History, old: History) {
+    h.versions = old.versions
+    h.serials = old.serials
+}
+priv fn History.last(h: History) -> u64 { h.snaps.len() - 1 }
+
+/// A factor gives way to a new one, and is kept if the last snapshot needs it.
+pub fn History.new_factor(mut h: History, move old: nodelp.Inverse) {
+    if h.snaps.len() > 0 && h.snaps[h.last()].version == h.version { h.store.push(Stored { version: h.version, inv: move old }) }
+    h.versions += 1
+    h.version = h.versions
+}
+pub fn History.add(mut h: History, note: Note, move is_basic: Vec<bool>) -> Mark {
+    while h.snaps.len() >= h.max {
+        let _ = h.snaps.try_remove(0)
+        while h.store.len() > 0 && h.snaps.len() > 0 && h.store[0].version < h.snaps[0].version { let _ = h.store.try_remove(0) }
+    }
+    h.serials += 1
+    h.snaps.push(Snap { serial: h.serials, version: h.version, note, is_basic: move is_basic, saved: .None, journal: nodelp.bounds.Journal.new() })
+    Mark { at: h.last(), serial: h.serials }
+}
+/// The last snapshot of a basis.
+pub fn History.find(h: History, is_basic: Vec<bool>) -> Option<Mark> {
+    let q = h.snaps.len()
+    while q > 0 {
+        q -= 1
+        if h.snaps[q].is_basic == is_basic { return .Some(Mark { at: q, serial: h.snaps[q].serial }) }
+    }
+    .None
+}
+/// The proof that the last snapshot has its copy, if it has one or there is none.
+@inline(always)
+pub fn History.kept(h: History) -> Option<Kept> {
+    if h.snaps.len() == 0 || h.snaps[h.last()].saved is .Some(_) { .Some(Kept { ok: true }) } else { .None }
+}
+/// Stores the copy of the state in force for the last snapshot, as it was before the changes of its journal.
+pub fn History.keep(mut h: History, move now: Saved) -> Kept {
+    let last = h.last()
+    let e = h.snaps[last].journal.changes().len()
+    while e > 0 {
+        e -= 1
+        let c = h.snaps[last].journal.changes()[e]
+        now.side.put(c.j, c.side)
+        now.x.put(c.j, c.x)
+        now.d.put(c.j, c.d)
+    }
+    h.snaps[last].saved = .Some(move now)
+    Kept { ok: true }
+}
+pub fn History.log(mut h: History, b: nodelp.bounds.Bounds, j: nodelp.Var, side: nodelp.Side, x: f64, d: f64) -> nodelp.bounds.Logged {
+    if h.snaps.len() == 0 {
+        h.nowhere.forget()
+        return h.nowhere.log(b, j, side, x, d)
+    }
+    let last = h.last()
+    h.snaps[last].journal.log(b, j, side, x, d)
+}
+
+@inline(always)
+pub fn History.is_last(h: History, m: Mark) -> bool { m.at + 1 == h.snaps.len() }
+/// Lends the state of a snapshot, unless it is stale or has no copy.
+pub fn History.lend(mut h: History, m: Mark) -> Loan fails { nodelp.Lost } {
+    if m.at >= h.snaps.len() || h.snaps[m.at].serial != m.serial { fail nodelp.Lost { why: .NotKept } }
+    let taken = std.mem.replace(mut h.snaps[m.at].saved, .None)
+    let .Some(s) = move taken else { fail nodelp.Lost { why: .NotKept } }
+    Loan { at: m.at, saved: move s, note: h.snaps[m.at].note, version: h.snaps[m.at].version }
+}
+@inline(always)
+pub fn Loan.state(l: Loan) -> view Saved from { l } { l.saved }
+@inline(always)
+pub fn Loan.note_of(l: Loan) -> Note { l.note }
+pub fn History.give_back(mut h: History, move l: Loan) {
+    let Loan { at, saved, note, version } = move l
+    h.snaps[at].saved = .Some(move saved)
+}
+
+/// Takes the changes of bounds back to the snapshot, and drops all later ones.
+pub fn History.go_back(mut h: History, l: Loan, mut b: nodelp.bounds.Bounds, lp: nodelp.Lp) {
+    let q = h.snaps.len()
+    while q > l.at {
+        q -= 1
+        h.snaps[q].journal.undo(mut b, lp)
+    }
+    h.snaps.truncate(l.at + 1)
+    while h.store.len() > 0 && h.store[h.store.len() - 1].version > l.version { h.store.truncate(h.store.len() - 1) }
+}
+/// The factor of the snapshot, if another one is in force.
+pub fn History.factor_of(mut h: History, l: Loan) -> Option<nodelp.Inverse> fails { nodelp.Lost } {
+    if l.version == h.version { return .None }
+    // the newest stored factor is this snapshot's
+    let .Some(f) = h.store.try_pop() else { fail nodelp.Lost { why: .NotKept } }
+    h.version = l.version
+    .Some(move f.inv)
+}

@@ -1,0 +1,49 @@
+namespace nodelp.costs
+
+/// Moving a cost away from the LP's own. A bound from moved costs is no bound for the LP, so whatever may move one
+/// says `needs { Shift }`, and the functions that report a bound or an answer don't have it.
+pub service Shift {
+    fn moved(j: nodelp.Var, by: f64) -> ();
+}
+pub layer Shift.Quiet: Shift {
+    @inline(always)
+    fn moved(j: nodelp.Var, by: f64) -> () { }
+}
+
+/// The costs in force. How far they are from the LP's is kept with them, and nothing outside this file can write either.
+pub struct Costs {
+    priv c: nodelp.Table<nodelp.Var, f64>
+    priv perturbed: bool
+    priv shifted: f64
+}
+priv const SHIFT_TOLERANCE: f64 = 1.0e-9
+
+pub fn Costs.of(lp: nodelp.Lp) -> Costs { Costs { c: lp.cost.clone(), perturbed: false, shifted: 0.0 } }
+@inline(always)
+pub fn Costs.at(c: Costs, j: nodelp.Var) -> f64 { c.c.at(j) }
+@inline(always)
+pub fn Costs.is_perturbed(c: Costs) -> bool { c.perturbed }
+/// Whether they are too far from the LP's costs for its bound.
+@inline(always)
+pub fn Costs.are_off(c: Costs) -> bool { c.perturbed || c.shifted > SHIFT_TOLERANCE }
+
+/// Moves a cost so far that the solve has to clean up.
+pub fn Costs.perturb(mut c: Costs, j: nodelp.Var, by: f64) needs { Shift } {
+    Shift.moved(j, by)
+    c.c.put(j, c.c.at(j) + by)
+    c.perturbed = true
+}
+/// The costs count as moved from now on, even if none is.
+pub fn Costs.leave_true(mut c: Costs) needs { Shift } { c.perturbed = true }
+/// Takes a dual value out of the cost of `j`. Many small ones add up to one that counts.
+pub fn Costs.absorb(mut c: Costs, j: nodelp.Var, d: f64) needs { Shift } {
+    Shift.moved(j, - d)
+    c.shifted += d.abs()
+    c.c.put(j, c.c.at(j) - d)
+}
+/// Back to the LP's costs, which anyone may do.
+pub fn Costs.reset(mut c: Costs, lp: nodelp.Lp) {
+    if c.perturbed || c.shifted > 0.0 { c.c.copy_from(lp.cost) }
+    c.perturbed = false
+    c.shifted = 0.0
+}

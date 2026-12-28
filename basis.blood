@@ -51,10 +51,10 @@ pub fn Places.new(size: u64) -> Places {
 pub fn Places.any_missed(b: Places) -> bool { b.num > 0 }
 
 /// Puts variable `v` at `p`, with its bounds.
-pub fn Places.seat(mut b: Places, lp: Lp, bounds: Bounds, p: Pos, v: Var) {
+pub fn Places.seat(mut b: Places, lp: Lp, bounds: nodelp.bounds.Bounds, p: Pos, v: Var) {
     b.basic.put(p, v)
-    b.lower.put(p, bounds.lo.at(v))
-    b.upper.put(p, bounds.up.at(v))
+    b.lower.put(p, bounds.lo(v))
+    b.upper.put(p, bounds.up(v))
     b.tolerance.put(p, lp.tolerance.at(v))
     b.least.put(p, lp.least.at(v))
 }
@@ -304,7 +304,7 @@ pub fn Ratio.new(lp: Lp) -> Ratio {
 }
 
 /// Finds the groups. `slope` is what the infeasibility still allows, and comes back as what is left of it.
-pub fn Ratio.test(mut t: Ratio, r: PivotalRow, bounds: Bounds, d: Table<Var, f64>, side: Table<Var, Side>, sg: f64, least: f64, tol: f64, mut slope: f64) {
+pub fn Ratio.test(mut t: Ratio, r: PivotalRow, bounds: nodelp.bounds.Bounds, d: Table<Var, f64>, side: Table<Var, Side>, sg: f64, least: f64, tol: f64, mut slope: f64) {
     t.taken.clear()
     t.group.clear()
     t.group.push(0)
@@ -353,7 +353,7 @@ pub fn Ratio.test(mut t: Ratio, r: PivotalRow, bounds: Bounds, d: Table<Var, f64
             for h in 0..num {
                 let k = t.hit[h].to_u64()
                 if dj[k] <= step * a[k] {
-                    let c = Candidate { a: a[k], dj: dj[k], range: bounds.up.at(t.var[k]) - bounds.lo.at(t.var[k]), j: t.var[k] }
+                    let c = Candidate { a: a[k], dj: dj[k], range: bounds.up(t.var[k]) - bounds.lo(t.var[k]), j: t.var[k] }
                     slope -= c.range * c.a
                     t.hit[t.taken.len()] = k.to_u32()
                     t.taken.push(c)
@@ -373,7 +373,7 @@ pub fn Ratio.test(mut t: Ratio, r: PivotalRow, bounds: Bounds, d: Table<Var, f64
             for k in from..nc {
                 // The one that set the step is taken even if rounding leaves it outside
                 if dj[k] <= step * a[k] || k == kn {
-                    let c = Candidate { a: a[k], dj: dj[k], range: bounds.up.at(t.var[k]) - bounds.lo.at(t.var[k]), j: t.var[k] }
+                    let c = Candidate { a: a[k], dj: dj[k], range: bounds.up(t.var[k]) - bounds.lo(t.var[k]), j: t.var[k] }
                     slope -= c.range * c.a
                     t.hit[t.taken.len()] = k.to_u32()
                     t.taken.push(c)
@@ -389,7 +389,7 @@ pub fn Ratio.test(mut t: Ratio, r: PivotalRow, bounds: Bounds, d: Table<Var, f64
 
 /// Most tests end in the first group. The step only shrinks, so few candidates are within it when this scan
 /// meets them. Returns false if another group may follow, and then leaves the slope as it was.
-priv fn Ratio.first_group(mut t: Ratio, r: PivotalRow, bounds: Bounds, d: Table<Var, f64>, side: Table<Var, Side>, sg: f64, least: f64, tol: f64, mut slope: f64) -> bool {
+priv fn Ratio.first_group(mut t: Ratio, r: PivotalRow, bounds: nodelp.bounds.Bounds, d: Table<Var, f64>, side: Table<Var, Side>, sg: f64, least: f64, tol: f64, mut slope: f64) -> bool {
     let a = t.a.view_of_mut()
     let dj = t.dj.view_of_mut()
     let sides = side.all()
@@ -441,7 +441,7 @@ priv fn Ratio.first_group(mut t: Ratio, r: PivotalRow, bounds: Bounds, d: Table<
     for k in 0..nc {
         if dj[k] <= step * a[k] {
             let j = t.var[k]
-            let c = Candidate { a: a[k], dj: dj[k], range: bounds.up.at(j) - bounds.lo.at(j), j }
+            let c = Candidate { a: a[k], dj: dj[k], range: bounds.up(j) - bounds.lo(j), j }
             rest -= c.range * c.a
             t.taken.push(c)
         }

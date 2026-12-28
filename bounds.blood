@@ -1,0 +1,85 @@
+namespace nodelp.bounds
+
+/// A value in the units of the LP as it was given. The kernel computes with scaled ones, which are plain numbers, and
+/// only the two functions of `Lp` below lead from one to the other.
+@derive(Copy, Eq)
+pub struct Own { pub v: f64 }
+@inline(always)
+pub fn own(v: f64) -> Own { Own { v } }
+pub fn owns(v: [f64]) -> Vec<Own> { [Own { v: x } for x in v] }
+
+@inline(always)
+pub fn nodelp.Lp.to_scaled(lp: nodelp.Lp, j: nodelp.Var, x: Own) -> f64 { x.v / lp.unscale.at(j) }
+@inline(always)
+pub fn nodelp.Lp.to_own(lp: nodelp.Lp, j: nodelp.Var, x: f64) -> Own { Own { v: x * lp.unscale.at(j) } }
+
+/// Bounds of all variables in scaled units, and those of the columns as they were given. The two agree, because only
+/// `set` writes them.
+pub struct Bounds {
+    priv scaled_lo: nodelp.Table<nodelp.Var, f64>
+    priv scaled_up: nodelp.Table<nodelp.Var, f64>
+    priv given_lo: Vec<Own>
+    priv given_up: Vec<Own>
+}
+pub fn Bounds.new(lo: Vec<f64>, up: Vec<f64>, lower: Vec<f64>, upper: Vec<f64>) -> Bounds {
+    Bounds { scaled_lo: nodelp.Table.of(lo.clone()), scaled_up: nodelp.Table.of(up.clone()), given_lo: owns(lower), given_up: owns(upper) }
+}
+@inline(always)
+pub fn Bounds.lo(b: Bounds, j: nodelp.Var) -> f64 { b.scaled_lo.at(j) }
+@inline(always)
+pub fn Bounds.up(b: Bounds, j: nodelp.Var) -> f64 { b.scaled_up.at(j) }
+@inline(always)
+pub fn Bounds.lower(b: Bounds, j: nodelp.Var) -> Own { b.given_lo[j.i] }
+@inline(always)
+pub fn Bounds.upper(b: Bounds, j: nodelp.Var) -> Own { b.given_up[j.i] }
+priv fn Bounds.write(mut b: Bounds, lp: nodelp.Lp, j: nodelp.Var, l: Own, u: Own) {
+    b.given_lo[j.i] = l
+    b.given_up[j.i] = u
+    b.scaled_lo.put(j, lp.to_scaled(j, l))
+    b.scaled_up.put(j, lp.to_scaled(j, u))
+}
+
+/// A column before its bounds change.
+@derive(Copy)
+pub struct Change { pub j: nodelp.Var, pub side: nodelp.Side, pub x: f64, pub d: f64, priv lower: Own, priv upper: Own }
+
+/// The changes since a snapshot, in order.
+pub struct Journal { priv all: Vec<Change> }
+/// Says that the bounds of one column are in the journal. Only the journal issues it, and it is good for one change.
+pub struct Logged { priv j: nodelp.Var }
+
+pub fn Journal.new() -> Journal { Journal { all: [] } }
+pub fn Journal.log(mut g: Journal, b: Bounds, j: nodelp.Var, side: nodelp.Side, x: f64, d: f64) -> Logged {
+    g.all.push(Change { j, side, x, d, lower: b.lower(j), upper: b.upper(j) })
+    Logged { j }
+}
+/// The changes, for whoever wants the state before them. The last one comes first.
+pub fn Journal.changes(g: Journal) -> [Change] { g.all.view_of() }
+pub fn Journal.forget(mut g: Journal) { g.all.clear() }
+/// Takes all of them back.
+pub fn Journal.undo(mut g: Journal, mut b: Bounds, lp: nodelp.Lp) {
+    while g.all.try_pop() is .Some(c) { b.write(lp, c.j, c.lower, c.upper) }
+}
+/// New bounds for the column of the ticket.
+pub fn Bounds.set(mut b: Bounds, lp: nodelp.Lp, move t: Logged, l: Own, u: Own) { b.write(lp, t.j, l, u) }
+
+/// The bounds that a box has replaced. It is linear: a path that doesn't reopen the box doesn't compile.
+pub linear struct Boxed { priv lo: nodelp.Table<nodelp.Var, f64>, priv up: nodelp.Table<nodelp.Var, f64> }
+
+/// Zero for each finite bound, and for an infinite one 1 away, or 1000 for a free variable.
+pub fn Bounds.close(mut b: Bounds) -> Boxed {
+    let old = Boxed { lo: b.scaled_lo.clone(), up: b.scaled_up.clone() }
+    for q in 0..b.scaled_lo.len() {
+        let j = nodelp.var(q)
+        let below = b.lo(j) == -nodelp.INF
+        let above = b.up(j) == nodelp.INF
+        b.scaled_lo.put(j, if !below { 0.0 } else if above { -1000.0 } else { -1.0 })
+        b.scaled_up.put(j, if !above { 0.0 } else if below { 1000.0 } else { 1.0 })
+    }
+    move old
+}
+pub fn Bounds.reopen(mut b: Bounds, move old: Boxed) {
+    let Boxed { lo, up } = move old
+    b.scaled_lo = move lo
+    b.scaled_up = move up
+}

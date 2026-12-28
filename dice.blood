@@ -1,0 +1,24 @@
+namespace nodelp.dice
+
+/// Drawing a random number. Two runs of one search have to draw the same ones, so a function that draws says so.
+pub service Chance {
+    fn drawn() -> ();
+}
+pub layer Chance.Seeded: Chance {
+    @inline(always)
+    fn drawn() -> () { }
+}
+
+/// The random state. It belongs to a kernel, and a snapshot takes a copy, so that a return repeats the numbers.
+@derive(Copy)
+pub struct Dice { priv state: u64 }
+
+pub fn Dice.new() -> Dice { Dice { state: 88172645463325252 } }
+/// The next number, from 0 to 1.
+pub fn Dice.draw(mut d: Dice) -> f64 needs { Chance } {
+    Chance.drawn()
+    d.state = d.state ^ (d.state << 13)
+    d.state = d.state ^ (d.state >> 7)
+    d.state = d.state ^ (d.state << 17)
+    (d.state >> 11).to_f64() * (1.0 / 9007199254740992.0)
+}

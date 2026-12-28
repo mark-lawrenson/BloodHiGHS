@@ -1,0 +1,47 @@
+namespace nodelp.room
+
+/// Taking more memory in a solve. What prices, tests ratios or reads an answer doesn't have it, and so can't grow the
+/// storage of the factor.
+pub service Grow {
+    fn grown(values: u64) -> ();
+}
+pub layer Grow.Freely: Grow {
+    @inline(always)
+    fn grown(values: u64) -> () { }
+}
+
+/// A list that only a holder of `Grow` makes longer. Cutting it back needs nothing.
+pub struct Stack<T> { priv v: Vec<T> }
+
+pub fn Stack.of<T: std.Copy>(move v: Vec<T>) -> Stack<T> { Stack { v: move v } }
+@inline(always)
+pub fn Stack.push<T: std.Copy>(mut s: Stack<T>, x: T) needs { Grow } {
+    Grow.grown(1)
+    s.v.push(x.clone())
+}
+pub fn Stack.reserve<T: std.Copy>(mut s: Stack<T>, n: u64) needs { Grow } {
+    Grow.grown(n)
+    s.v.reserve(n)
+}
+/// At least `n` values, with `x` for the new ones.
+pub fn Stack.extend_to<T: std.Copy>(mut s: Stack<T>, n: u64, x: T) needs { Grow } {
+    if s.v.len() >= n { return }
+    let want = n + n / 2 + 16
+    Grow.grown(want - s.v.len())
+    s.v.reserve(want - s.v.len())
+    while s.v.len() < want { s.v.push(x.clone()) }
+}
+@inline(always)
+pub fn Stack.at<T: std.Copy>(s: Stack<T>, k: u64) -> T { s.v[k] }
+@inline(always)
+pub fn Stack.put<T: std.Copy>(mut s: Stack<T>, k: u64, x: T) { s.v[k] = x }
+@inline(always)
+pub fn Stack.len<T: std.Copy>(s: Stack<T>) -> u64 { s.v.len() }
+@inline(always)
+pub fn Stack.view_of<T: std.Copy>(s: Stack<T>) -> [T] { s.v.view_of() }
+@inline(always)
+pub fn Stack.view_of_mut<T: std.Copy>(mut s: Stack<T>) -> [T] { s.v.view_of_mut() }
+@inline(always)
+pub fn Stack.swap<T: std.Copy>(mut s: Stack<T>, a: u64, b: u64) { s.v.swap(a, b) }
+@inline(always)
+pub fn Stack.truncate<T: std.Copy>(mut s: Stack<T>, n: u64) { s.v.truncate(n) }
