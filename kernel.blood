@@ -384,61 +384,8 @@ priv fn Kernel.add_duals(mut k: Kernel) {
     }
 }
 
-/// The squared norms of the rows of the inverse, right after a factorisation.
 priv fn Kernel.fresh_weights(mut k: Kernel) needs { Halt } fails { Lost } {
-    let k0 = k.inv.factor.size
-    let solved: u64 = 0
-    let v = k.desk.open()
-    let single: Vec<(Pos, f64, Pos)> = []
-    for q in 0..k0 {
-        let p = pos(q)
-        let f = k.inv.factor
-        if f.urs[q] == f.urs[q + 1] && f.lrs[q] == f.lrs[q + 1] {
-            k.places.weight.put(p, f.inverse[q] * f.inverse[q])
-            continue
-        }
-        if solved % 64 == 0 && Halt.out_of_time() {
-            k.desk.wipe(move v)
-            fail Lost { why: .OutOfTime }
-        }
-        solved += 1
-        v.a.put(p, 1.0)
-        v.ix[0] = p
-        v.nz = 1
-        k.places.weight.put(p, row_norm(f, mut k.tools, mut v))
-    }
-    for q in 0..k.lp.m {
-        let i = row(q)
-        if !k.is_seated(i) { continue }
-        let nz: u64 = 0
-        let alone = 0.0
-        for e in k.rows.active_end.at(i)..k.rows.start[q + 1] {
-            let p = k.place.at(k.rows.col[e])
-            if p == k.lp.nowhere() { continue }
-            alone = - k.rows.val[e]
-            v.a.put(p, alone)
-            v.ix[nz] = p
-            nz += 1
-        }
-        v.nz = nz
-        if nz == 0 {
-            k.places.weight.put(k.lp.home(i), 1.0)
-        } else if nz == 1 {
-            single.push((k.lp.home(i), alone, v.ix[0]))
-            v.a.put(v.ix[0], 0.0)
-            v.nz = 0
-        } else {
-            if solved % 64 == 0 && Halt.out_of_time() {
-                k.desk.wipe(move v)
-                fail Lost { why: .OutOfTime }
-            }
-            solved += 1
-            k.places.weight.put(k.lp.home(i), row_norm(k.inv.factor, mut k.tools, mut v) + 1.0)
-        }
-    }
-    k.desk.wipe(move v)
-    // slack rows with one basic column need no solve
-    for (p, x, at) in single { k.places.weight.put(p, 1.0 + x * x * k.places.weight.at(at)) }
+    fresh_weights(k.lp, k.rows, k.place, k.home, k.inv.factor, mut k.tools, mut k.places.weight)?
 }
 
 // ------------------------------------------------------------------ starts

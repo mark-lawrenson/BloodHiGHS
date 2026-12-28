@@ -1,0 +1,225 @@
+namespace nodelp
+
+/// A row of the inverse whose squared norm is wanted. Its right-hand side is `terms[begin..end]` of the list that
+/// comes with it, by position.
+@derive(Copy)
+priv struct Asked {
+    p: Pos
+    begin: u32
+    end: u32
+    /// Where its way begins in U and ends in L. Rows with much the same way are solved together.
+    in_u: u32
+    in_l: u32
+}
+@derive(Copy)
+priv struct Term { v: f64, at: u32 }
+/// A pivot on the way: where its right-hand side is, and what is subtracted from it.
+@derive(Copy)
+priv struct Stop { t: u32, from: u32, begin: u32, end: u32 }
+
+priv const LANES: u64 = 16
+priv const GROUP: u64 = 64
+
+/// The pivots that a group of rows passes, in order. It is worked out once for the group.
+priv struct Way {
+    stops: Vec<Stop>
+    terms: Vec<Term>
+    slot: Vec<u32>
+    fill_u: Vec<u32>
+    fill_l: Vec<u32>
+    value: Vec<f64>
+}
+
+/// Adds the pivots in `b`, and all that they reach through U or L, to the way. U leaves its pivots in `b` for L,
+/// which clears them.
+priv fn Way.reach(mut w: Way, up: bool, words: u64, mut b: [u64], start: [u32], index: [Pos], value: [f64], begin: [u32], shift: u32) {
+    for k in 0..words {
+        let q = if up { k } else { words - 1 - k }
+        let left = b[q]
+        while left != 0 {
+            let s = if up { left.trailing_zeros() } else { 63 - left.leading_zeros() }
+            left = left ^ (1 << s)
+            let t = q * 64 + s
+            let num = w.stops.len().to_u32()
+            if up { w.slot[t] = num }
+            let end = if up { w.fill_u[t] } else { w.fill_l[t] }
+            w.stops.push(Stop { t: t.to_u32(), from: w.slot[t], begin: shift + begin[t], end: shift + end })
+            if up { w.fill_u[t] = begin[t] } else { w.fill_l[t] = begin[t] }
+            for e in start[t]..start[t + 1] {
+                let i = index[e]
+                let bit: u64 = 1 << (i.at() & 63)
+                if i.at() >> 6 == q { left = left | bit }
+                b[i.at() >> 6] = b[i.at() >> 6] | bit
+                let to = if up { w.fill_u[i.i] } else { w.fill_l[i.i] }
+                w.terms[shift + to] = Term { v: value[e], at: num }
+                if up { w.fill_u[i.i] = to + 1 } else { w.fill_l[i.i] = to + 1 }
+            }
+        }
+        if !up { b[q] = 0 }
+    }
+}
+
+/// Solves up to `LANES` rows side by side and returns their squared norms.
+priv fn Way.norms(mut w: Way, f: Factor, num_u: u64, rows: [Asked], rhs: [Term]) -> [f64; 16] {
+    let a = w.value.view_of_mut()
+    for k in 0..LANES * num_u { a[k] = 0.0 }
+    for l in 0..rows.len() {
+        for k in rows[l].begin..rows[l].end { a[LANES * w.slot[rhs[k].at].to_u64() + l] = rhs[k].v }
+    }
+    let zero = std.simd.f64x4.splat(0.0)
+    let s0 = zero
+    let s1 = zero
+    let s2 = zero
+    let s3 = zero
+    let terms = w.terms.view_of()
+    for s in 1..w.stops.len() {
+        let p = w.stops[s]
+        let from = p.from.to_u64() * LANES
+        let x0 = std.simd.f64x4.load_slice(a, from)
+        let x1 = std.simd.f64x4.load_slice(a, from + 4)
+        let x2 = std.simd.f64x4.load_slice(a, from + 8)
+        let x3 = std.simd.f64x4.load_slice(a, from + 12)
+        for e in terms[p.begin.to_u64()..p.end.to_u64()] {
+            let v = std.simd.f64x4.splat(e.v)
+            let at = e.at.to_u64() * LANES
+            let y = a[at..at + 16]
+            x0 = x0 - std.simd.f64x4.load_slice(y, 0) * v
+            x1 = x1 - std.simd.f64x4.load_slice(y, 4) * v
+            x2 = x2 - std.simd.f64x4.load_slice(y, 8) * v
+            x3 = x3 - std.simd.f64x4.load_slice(y, 12) * v
+        }
+        if s < num_u {
+            let v = std.simd.f64x4.splat(f.inverse[p.t])
+            x0 = x0 * v
+            x1 = x1 * v
+            x2 = x2 * v
+            x3 = x3 * v
+        } else {
+            s0 = s0 + x0 * x0
+            s1 = s1 + x1 * x1
+            s2 = s2 + x2 * x2
+            s3 = s3 + x3 * x3
+        }
+        let to = s * LANES
+        std.simd.f64x4.store_slice(x0, mut a, to)
+        std.simd.f64x4.store_slice(x1, mut a, to + 4)
+        std.simd.f64x4.store_slice(x2, mut a, to + 8)
+        std.simd.f64x4.store_slice(x3, mut a, to + 12)
+    }
+    let out: [f64; 16] = [0.0; 16]
+    std.simd.f64x4.store_slice(s0, mut out, 0)
+    std.simd.f64x4.store_slice(s1, mut out, 4)
+    std.simd.f64x4.store_slice(s2, mut out, 8)
+    std.simd.f64x4.store_slice(s3, mut out, 12)
+    out
+}
+
+/// Numbers the pivots so that each is followed by those below it in a forest. The parent of a pivot is a later one,
+/// or an earlier one, or none.
+priv fn number(parent: Vec<u32>, later: bool) -> Vec<u32> {
+    let k = parent.len()
+    let size = Vec.filled<u32>(k, 1)
+    for s in 0..k {
+        let t = if later { s } else { k - 1 - s }
+        if parent[t] != std.u32.MAX { size[parent[t]] += size[t] }
+    }
+    let roots: u32 = 0
+    let place = Vec.filled<u32>(k, 0)
+    for s in 0..k {
+        let t = if later { k - 1 - s } else { s }
+        let mine = if parent[t] != std.u32.MAX { size[parent[t]] } else { roots }
+        if parent[t] != std.u32.MAX { size[parent[t]] = mine + size[t] } else { roots = mine + size[t] }
+        place[t] = mine
+        size[t] = mine + 1 // from now on the next free place below t
+    }
+    move place
+}
+
+/// The squared norms of the rows of the inverse, right after a factorisation. No weight depends on the groups: a row
+/// reads no value of another one, and where only others have entries it subtracts and adds zeros.
+pub fn fresh_weights(lp: Lp, rows: RowLists, place: Table<Var, Pos>, home: Table<Row, Pos>, f: Factor, mut tools: Tools, mut weight: Table<Pos, f64>) needs { Halt } fails { Lost } {
+    let k0 = f.size
+    let none = std.u32.MAX
+    let parent = Vec.filled<u32>(k0, none)
+    for t in 0..k0 { if f.lrs[t] < f.lrs[t + 1] { parent[t] = f.lri[f.lrs[t + 1] - 1].i } }
+    let place_l = number(parent, false)
+    let last = Vec.filled<u32>(k0, 0)
+    let q = k0
+    while q > 0 {
+        q -= 1
+        parent[q] = if f.urs[q] < f.urs[q + 1] { f.uri[f.urs[q]].i } else { none }
+        let end = q.to_u32()
+        for e in f.urs[q]..f.urs[q + 1] { if last[f.uri[e].i] > end { end = last[f.uri[e].i] } }
+        last[q] = end
+    }
+    let place_u = number(parent, true)
+
+    let asked: Vec<Asked> = []
+    let ones: Vec<Asked> = []
+    let rhs: Vec<Term> = []
+    for t in 0..k0 {
+        if f.urs[t] == f.urs[t + 1] && f.lrs[t] == f.lrs[t + 1] {
+            weight.put(pos(t), f.inverse[t] * f.inverse[t])
+            continue
+        }
+        let n = rhs.len().to_u32()
+        asked.push(Asked { p: pos(t), begin: n, end: n + 1, in_u: place_u[t], in_l: place_l[last[t]] })
+        rhs.push(Term { v: 1.0, at: t.to_u32() })
+    }
+    let nowhere = lp.nowhere()
+    for i in 0..lp.m {
+        let p = lp.home(row(i))
+        if home.at(row(i)) != p { continue }
+        let begin = rhs.len().to_u32()
+        let first = none
+        let end: u32 = 0
+        for e in rows.active_end.at(row(i))..rows.start[i + 1] {
+            let t = place.at(rows.col[e])
+            if t == nowhere { continue }
+            rhs.push(Term { v: - rows.val[e], at: t.i })
+            if t.i < first { first = t.i }
+            if last[t.i] > end { end = last[t.i] }
+        }
+        let n = rhs.len().to_u32()
+        if n == begin {
+            weight.put(p, 1.0)
+        } else if n == begin + 1 {
+            ones.push(Asked { p, begin, end: n, in_u: 0, in_l: 0 })
+        } else {
+            asked.push(Asked { p, begin, end: n, in_u: place_u[first], in_l: place_l[end] })
+        }
+    }
+    asked.sort_by { x, y => if x.in_l != y.in_l { x.in_l.cmp(y.in_l) } else if x.in_u != y.in_u { x.in_u.cmp(y.in_u) } else { x.p.i.cmp(y.p.i) } }
+
+    let nu = f.uv.len()
+    let w = Way { stops: [], terms: Vec.filled(nu + f.lv.len() + 1, Term { v: 0.0, at: 0 }), slot: Vec.filled<u32>(k0, 0), fill_u: f.us.clone(), fill_l: f.ls.clone(), value: [] }
+    let words = (k0 >> 6) + 1
+    let g: u64 = 0
+    while g < asked.len() {
+        if Halt.out_of_time() { fail Lost { why: .OutOfTime } }
+        let end = if g + GROUP < asked.len() { g + GROUP } else { asked.len() }
+        let b = tools.free_bits()
+        for r in asked.view_of()[g..end] { for k in r.begin..r.end { set_bit(mut b, Pos { i: rhs[k].at }) } }
+        w.stops.clear()
+        w.stops.push(Stop { t: 0, from: 0, begin: 0, end: 0 }) // slot 0 stays zero
+        w.reach(true, words, mut b, f.urs, f.uri, f.urv, f.us, 0)
+        let num_u = w.stops.len()
+        w.reach(false, words, mut b, f.lrs, f.lri, f.lrv, f.ls, nu.to_u32())
+        grow(mut w.value, LANES * w.stops.len(), 0.0)
+        let from = g
+        while from < end {
+            let to = if from + LANES < end { from + LANES } else { end }
+            let part = asked.view_of()[from..to]
+            let norm = w.norms(f, num_u, part, rhs)
+            for l in 0..part.len() { weight.put(part[l].p, norm[l] + (if part[l].p.at() >= lp.cap { 1.0 } else { 0.0 })) }
+            from = to
+        }
+        for s in 1..num_u { w.slot[w.stops[s].t] = 0 }
+        g = end
+    }
+    // slack rows with one basic column need no solve
+    for r in ones {
+        let e = rhs[r.begin]
+        weight.put(r.p, 1.0 + e.v * e.v * weight.at(Pos { i: e.at }))
+    }
+}

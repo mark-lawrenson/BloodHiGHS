@@ -890,44 +890,5 @@ pub fn pack(mut v: nodelp.desk.Loaded) {
 @inline(always)
 pub fn value_at(v: nodelp.desk.Loaded, k: u64) -> f64 { if k < v.nk { v.a.at(v.ix[k]) } else { v.sl[k - v.nk] } }
 
-/// The squared norm of the row of the inverse whose right-hand side is loaded in `v`, without updates. Drops
-/// nothing, adds from the last pivot to the first, and leaves `v` clean.
-pub fn row_norm(f: Factor, mut t: Tools, mut v: nodelp.desk.Loaded) -> f64 {
-    let a = v.a.all_mut()
-    let b = t.bits.view_of_mut()
-    let b2 = t.bits2.view_of_mut()
-    for k in 0..v.nz { set_bit(mut b, v.ix[k]) }
-    v.nz = 0
-    let words = (f.size >> 6) + 1
-    for w in 0..words {
-        while b[w] != 0 {
-            let q = w * 64 + b[w].trailing_zeros()
-            b[w] = b[w] & (b[w] - 1)
-            let y = a[q] * f.inverse[q]
-            a[q] = y
-            set_bit(mut b2, pos(q))
-            for e in f.urs[q]..f.urs[q + 1] {
-                a[f.uri[e].i] -= f.urv[e] * y
-                set_bit(mut b, f.uri[e])
-            }
-        }
-    }
-    let norm = 0.0
-    let w = words
-    while w > 0 {
-        w -= 1
-        while b2[w] != 0 {
-            let s = 63 - b2[w].leading_zeros()
-            b2[w] = b2[w] ^ (1 << s)
-            let q = w * 64 + s
-            let y = a[q]
-            a[q] = 0.0
-            norm += y * y
-            for e in f.lrs[q]..f.lrs[q + 1] {
-                a[f.lri[e].i] -= f.lrv[e] * y
-                set_bit(mut b2, f.lri[e])
-            }
-        }
-    }
-    norm
-}
+/// The set of positions that is empty between solves. Whoever fills it empties it.
+pub fn Tools.free_bits(mut t: Tools) -> [u64] { t.bits.view_of_mut() }
