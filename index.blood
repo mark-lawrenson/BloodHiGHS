@@ -67,6 +67,8 @@ pub fn Table.copy_from<K: Key, T: std.Copy>(mut t: Table<K, T>, from: Table<K, T
 pub const INF: f64 = std.f64.INFINITY
 /// A value no larger is dropped.
 pub const TINY: f64 = 1.0e-14
+priv const TINY_BITS: u64 = 0x3d06849b86a12b9b
+priv const INF_BITS: u64 = 0x7ff0000000000000
 /// Stands for a zero whose place is already listed.
 pub const MARK: f64 = 1.0e-50
 
@@ -77,6 +79,14 @@ pub fn larger(a: f64, b: f64) -> f64 { if a < b { b } else { a } }
 pub fn smaller(a: f64, b: f64) -> f64 { if b < a { b } else { a } }
 @inline(always)
 pub fn marked(t: f64) -> f64 { if t == 0.0 { MARK } else { t } }
+
+/// 1 if |x| is larger than `TINY`, else 0, to count with. The bits of a double are in the order of its size, and a
+/// loop that counts compares integers faster. Doubling drops the sign; a NaN lies beyond infinity and gives 0.
+@inline(always)
+pub fn is_large(x: f64) -> u64 { if (x.to_bits() << 1).wrapping_sub(2 * TINY_BITS + 1) < 2 * (INF_BITS - TINY_BITS) { 1 } else { 0 } }
+/// 1 for zero, else 0. No zero in a work vector is negative.
+@inline(always)
+pub fn is_zero(x: f64) -> u64 { if x.to_bits() == 0 { 1 } else { 0 } }
 
 @inline(always)
 pub fn set_bit(mut b: [u64], p: Pos) {

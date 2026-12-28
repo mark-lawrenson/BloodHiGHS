@@ -9,6 +9,11 @@ pub enum Side { AtUpper, Fixed, AtLower, Free }
 pub fn Side.sign(s: Side) -> f64 {
     match s { .AtUpper => -1.0, .Fixed => 0.0, .AtLower => 1.0, .Free => 1.0 }
 }
+/// The same for a scan that keeps whatever may be a candidate: a fixed one never is, and a free one always.
+@inline(always)
+priv fn Side.scan_sign(s: Side) -> f64 {
+    match s { .AtUpper => -1.0, .Fixed => std.f64.NAN, .AtLower => 1.0, .Free => 0.0 }
+}
 @inline(always)
 pub fn Side.opposite(s: Side) -> Side {
     match s { .AtUpper => .AtLower, .AtLower => .AtUpper, _ => s }
@@ -220,7 +225,7 @@ priv fn take(mut y: [f64], mut to: [Var], mut alpha: [f64], j: Var, nz: u64) -> 
     y[j.i] = 0.0
     to[nz] = j
     alpha[nz] = v
-    nz + (if v.abs() > TINY { 1 } else { 0 })
+    nz + is_large(v)
 }
 pub fn PivotalRow.price(mut r: PivotalRow, lp: Lp, rows: RowLists, inv: Inverse, place: Table<Var, Pos>, rho: nodelp.desk.Loaded) needs { Work } {
     let col = rows.col.view_of()
@@ -391,25 +396,45 @@ priv fn Ratio.first_group(mut t: Ratio, r: PivotalRow, bounds: Bounds, d: Table<
     let duals = d.all()
     let nc: u64 = 0
     let step = std.f64.MAX
-    let var_ = r.var.view_of()
-    let alpha = r.alpha.view_of()
-    for k in 0..r.num {
-        let j = var_[k]
-        let s = sides[j.i]
-        let dir = s.sign()
-        let al = alpha[k] * dir * sg
-        let dual = duals[j.i] * dir
-        if s == .Free {
-            al = al.abs()
-            dual = 0.0
+    let var_ = r.var.view_of()[0..r.num]
+    let alpha = r.alpha.view_of()[0..r.num]
+    let met = t.var.view_of_mut()
+    let n = r.num
+    let k: u64 = 0
+    while k < n {
+        // Four at once: most tests of four find none
+        let end = k + 4
+        if end <= n {
+            let (j0, j1, j2, j3) = (var_[k].i, var_[k + 1].i, var_[k + 2].i, var_[k + 3].i)
+            let way = std.simd.f64x4.from_array([sides[j0].scan_sign(), sides[j1].scan_sign(), sides[j2].scan_sign(), sides[j3].scan_sign()])
+            let dual = std.simd.f64x4.from_array([duals[j0], duals[j1], duals[j2], duals[j3]])
+            let al = std.simd.f64x4.load_slice(alpha, k) * way
+            if std.simd.boolx4.bitmask(dual * way <= al * std.simd.f64x4.splat(step * sg)) == 0 {
+                k = end
+                continue
+            }
+        } else {
+            end = n
         }
-        if dual <= step * al && al > least {
-            a[nc] = al
-            dj[nc] = dual
-            t.var[nc] = j
-            nc += 1
-            let rel = dual + tol
-            if rel < step * al { step = rel / al }
+        while k < end {
+            let j = var_[k]
+            let s = sides[j.i]
+            let dir = s.sign()
+            let al = alpha[k] * dir * sg
+            let dual = duals[j.i] * dir
+            if s == .Free {
+                al = al.abs()
+                dual = 0.0
+            }
+            if dual <= step * al && al > least {
+                a[nc] = al
+                dj[nc] = dual
+                met[nc] = j
+                nc += 1
+                let rel = dual + tol
+                if rel < step * al { step = rel / al }
+            }
+            k += 1
         }
     }
     let rest = slope

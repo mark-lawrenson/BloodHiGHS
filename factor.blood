@@ -879,24 +879,33 @@ pub fn solve_duals(inv: Inverse, mut y: [f64]) {
 /// nonzero in `touched`. A row can be listed twice.
 pub fn SlackPart.subtract(s: SlackPart, plain: bool, mut v: nodelp.desk.Loaded) {
     let a = v.a.all_mut()
-    let ns = v.num_touched
-    let at = s.at.view_of()
-    let val = s.val.view_of()
+    let touched = v.touched.view_of_mut()
+    let ix = v.ix.view_of()[0..v.nk]
+    v.num_touched = if plain { s.subtract_all(true, ix, mut a, mut touched, v.num_touched) } else { s.subtract_all(false, ix, mut a, mut touched, v.num_touched) }
+}
+@inline(always)
+priv fn SlackPart.subtract_all(s: SlackPart, plain: bool, ix: [Pos], mut a: [f64], mut touched: [Pos], num: u64) -> u64 {
+    let ns = num
     let start = s.start.all()
     let end = s.end.all()
-    let touched = v.touched.view_of_mut()
-    for p in v.ix.view_of()[0..v.nk] {
+    let ats = s.at.view_of()
+    let vals = s.val.view_of()
+    for p in ix {
         let f = - a[p.i]
-        for e in start[p.i]..end[p.i] {
+        let from = start[p.i].to_u64()
+        let to = end[p.i].to_u64()
+        let at = ats[from..to]
+        let val = vals[from..to]
+        for e in 0..at.len() {
             let i = at[e]
             let old = a[i.i]
             let new = old + val[e] * f
             touched[ns] = i
-            if old == 0.0 { ns += 1 }
+            ns += is_zero(old)
             a[i.i] = if plain { new } else { marked(new) }
         }
     }
-    v.num_touched = ns
+    ns
 }
 
 /// The same without the list of the rows. As a stream, one loop goes over the entries of all columns.
@@ -957,7 +966,7 @@ pub fn pack(mut v: nodelp.desk.Loaded) {
         a[i.i] = 0.0
         ix[nk + nz] = i
         sl[nz] = t
-        if t.abs() > TINY { nz += 1 }
+        nz += is_large(t)
     }
     v.nz = v.nk + nz
     v.num_touched = 0
