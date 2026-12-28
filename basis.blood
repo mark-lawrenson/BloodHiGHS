@@ -102,47 +102,101 @@ pub fn Places.worst(mut b: Places) -> Option<Pos> {
 @derive(Copy)
 pub struct Step { pub by: f64, pub own: f64, pub cross: f64 }
 
-/// The step at one position: value, weight and miss. `v` is the entry of the entering column and `t` that of the
-/// steepest-edge solve.
+/// The step at `n` positions: value, weight and miss. `entry` gives the position, the entry of the entering column
+/// there and that of the steepest-edge solve. The order in which rows are listed decides ties.
 @inline(always)
-priv fn Places.move_one(mut b: Places, s: Step, p: Pos, v: f64, t: f64) {
-    let x = b.value.at(p) - s.by * v
-    b.value.put(p, x)
-    b.weight.put(p, larger(b.weight.at(p) + v * (s.own * v + s.cross * t), b.least.at(p)))
-    let q = larger(b.lower.at(p) - x, x - b.upper.at(p))
-    if q > b.tolerance.at(p) {
-        b.miss.put(p, q * q)
-        if !b.listed.at(p) {
-            b.listed.put(p, true)
-            b.list[b.num] = p
-            b.num += 1
-        }
-    } else {
-        b.miss.put(p, 0.0)
+priv fn Places.move_by(mut b: Places, s: Step, n: u64, entry: u64 -> (Pos, f64, f64)) {
+    let value = b.value.all_mut()
+    let weight = b.weight.all_mut()
+    let miss = b.miss.all_mut()
+    let listed = b.listed.all_mut()
+    let list = b.list.view_of_mut()
+    let lower = b.lower.all()
+    let upper = b.upper.all()
+    let tolerance = b.tolerance.all()
+    let least = b.least.all()
+    let num = b.num
+    for k in 0..n {
+        let (p, v, t) = entry(k)
+        if v == 0.0 { continue }
+        let x = value[p.i] - s.by * v
+        value[p.i] = x
+        weight[p.i] = larger(weight[p.i] + v * (s.own * v + s.cross * t), least[p.i])
+        let q = larger(lower[p.i] - x, x - upper[p.i])
+        // No branch on whether it misses: that looks random
+        let is = q > tolerance[p.i]
+        let was = listed[p.i]
+        miss[p.i] = if is { q * q } else { 0.0 }
+        list[num] = p
+        listed[p.i] = if is { true } else { was }
+        num += if was { 0 } else if is { 1 } else { 0 }
     }
+    b.num = num
 }
-/// The step at the active positions. The order in which rows are listed decides ties.
+/// The same at the first positions, as many as there are values, four at a time.
+priv fn Places.move_first(mut b: Places, s: Step, a: [f64], w: [f64]) {
+    let n = a.len()
+    let value = b.value.all_mut()
+    let weight = b.weight.all_mut()
+    let miss = b.miss.all_mut()
+    let listed = b.listed.all_mut()
+    let list = b.list.view_of_mut()
+    let lower = b.lower.all()[0..n]
+    let upper = b.upper.all()[0..n]
+    let tolerance = b.tolerance.all()[0..n]
+    let least = b.least.all()[0..n]
+    let num = b.num
+    let zero = std.simd.f64x4.splat(0.0)
+    let by = std.simd.f64x4.splat(s.by)
+    let own = std.simd.f64x4.splat(s.own)
+    let cross = std.simd.f64x4.splat(s.cross)
+    let k: u64 = 0
+    while k + 4 <= n {
+        let v = std.simd.f64x4.load_slice(a, k)
+        let moves = v != zero
+        let x0 = std.simd.f64x4.load_slice(value, k)
+        let x = std.simd.f64x4.select(moves, x0 - by * v, x0)
+        std.simd.f64x4.store_slice(x, mut value, k)
+        let w0 = std.simd.f64x4.load_slice(weight, k)
+        let w1 = w0 + v * (own * v + cross * std.simd.f64x4.load_slice(w, k))
+        let floor = std.simd.f64x4.load_slice(least, k)
+        std.simd.f64x4.store_slice(std.simd.f64x4.select(moves, std.simd.f64x4.select(w1 < floor, floor, w1), w0), mut weight, k)
+        let under = std.simd.f64x4.load_slice(lower, k) - x
+        let over = x - std.simd.f64x4.load_slice(upper, k)
+        let q = std.simd.f64x4.select(under < over, over, under)
+        // Where nothing moves this finds what is there
+        let is = q > std.simd.f64x4.load_slice(tolerance, k)
+        std.simd.f64x4.store_slice(std.simd.f64x4.select(is, q * q, zero), mut miss, k)
+        let bits = std.simd.boolx4.bitmask(is)
+        while bits != 0 {
+            let p = pos(k + bits.trailing_zeros().to_u64())
+            bits = bits & (bits - 1)
+            list[num] = p
+            num += if listed[p.i] { 0 } else { 1 }
+            listed[p.i] = true
+        }
+        k += 4
+    }
+    b.num = num
+    let rest = k
+    b.move_by(s, n - rest) { q => (pos(rest + q), a[rest + q], w[rest + q]) }
+}
+/// The step at the active positions.
 pub fn Places.move_active(mut b: Places, s: Step, active: u64, col: nodelp.desk.Loaded, tau: nodelp.desk.Loaded) {
+    let a = col.a.all()
+    let w = tau.a.all()
     if col.ascending && 2 * col.nk > active {
-        for q in 0..active {
-            let p = pos(q)
-            let v = col.a.at(p)
-            if v != 0.0 { b.move_one(s, p, v, tau.a.at(p)) }
-        }
+        b.move_first(s, a[0..active], w[0..active])
     } else {
-        for k in 0..col.nk {
-            let p = col.ix[k]
-            let v = col.a.at(p)
-            if v != 0.0 { b.move_one(s, p, v, tau.a.at(p)) }
-        }
+        let ix = col.ix.view_of()[0..col.nk]
+        b.move_by(s, col.nk) { k => (ix[k], a[ix[k].i], w[ix[k].i]) }
     }
 }
 /// The step on the slack rows of the packed column `col`, with the steepest-edge values in that order.
 pub fn Places.move_slacks(mut b: Places, s: Step, col: nodelp.desk.Loaded, tau: [f64]) {
-    for k in 0..col.nz - col.nk {
-        let v = col.sl[k]
-        if v != 0.0 { b.move_one(s, col.ix[col.nk + k], v, tau[k]) }
-    }
+    let ix = col.ix.view_of()[col.nk..col.nz]
+    let sl = col.sl.view_of()
+    b.move_by(s, ix.len()) { k => (ix[k], sl[k], tau[k]) }
 }
 
 // ------------------------------------------------------------------ pivotal row and ratio test
@@ -159,26 +213,42 @@ pub fn PivotalRow.new(lp: Lp) -> PivotalRow {
     PivotalRow { var: Vec.filled(lp.total + 1, Var { i: 0 }), alpha: Vec.filled<f64>(lp.total + 1, 0.0), num: 0, sum: Vec.filled<f64>(lp.n + 1, 0.0) }
 }
 
+/// Moves the sum of column `j` to the end of the row, where it stays unless it is tiny.
+@inline(always)
+priv fn take(mut y: [f64], mut to: [Var], mut alpha: [f64], j: Var, nz: u64) -> u64 {
+    let v = y[j.i]
+    y[j.i] = 0.0
+    to[nz] = j
+    alpha[nz] = v
+    nz + (if v.abs() > TINY { 1 } else { 0 })
+}
 pub fn PivotalRow.price(mut r: PivotalRow, lp: Lp, rows: RowLists, inv: Inverse, place: Table<Var, Pos>, rho: nodelp.desk.Loaded) needs { Work } {
     let col = rows.col.view_of()
     let val = rows.val.view_of()
     let y = r.sum.view_of_mut()
+    let start = rows.start.view_of()
+    let end = rows.active_end.all()
+    let row_of = inv.row_of.all()
+    let at = rho.ix.view_of()[0..rho.nz]
+    let value = rho.a.all()
     let work: u64 = 0
-    for k in 0..rho.nz {
-        let i = inv.row_of.at(rho.ix[k])
-        work += (rows.active_end.at(i) - rows.start[i.i]).to_u64()
+    for p in at {
+        let i = row_of[p.i]
+        work += (end[i.i] - start[i.i]).to_u64()
     }
     Work.count(.SparseEntry, work + rho.nz)
     let few = work < rows.active.len() / 2
     let mark = few && !lp.plain_sums
-    for k in 0..rho.nz {
-        let p = rho.ix[k]
-        let i = inv.row_of.at(p)
-        let x = rho.a.at(p)
-        for e in rows.start[i.i]..rows.active_end.at(i) {
-            let j = col[e].i
-            let t = y[j] + val[e] * x
-            y[j] = if mark { marked(t) } else { t }
+    for p in at {
+        let i = row_of[p.i]
+        let x = value[p.i]
+        let from = start[i.i].to_u64()
+        let to = end[i.i].to_u64()
+        let c = col[from..to]
+        let v = val[from..to]
+        for e in 0..c.len() {
+            let t = y[c[e].i] + v[e] * x
+            y[c[e].i] = if mark { marked(t) } else { t }
         }
     }
     // Few terms: the columns in the order of the first term of each. The other terms of a column find the
@@ -187,33 +257,22 @@ pub fn PivotalRow.price(mut r: PivotalRow, lp: Lp, rows: RowLists, inv: Inverse,
     let alpha = r.alpha.view_of_mut()
     let nz: u64 = 0
     if few {
-        for k in 0..rho.nz {
-            let i = inv.row_of.at(rho.ix[k])
-            for e in rows.start[i.i]..rows.active_end.at(i) {
-                let j = col[e]
-                let v = y[j.i]
-                y[j.i] = 0.0
-                to[nz] = j
-                alpha[nz] = v
-                if v.abs() > TINY { nz += 1 }
-            }
+        for p in at {
+            let i = row_of[p.i]
+            for j in col[start[i.i].to_u64()..end[i.i].to_u64()] { nz = take(mut y, mut to, mut alpha, j, nz) }
         }
     } else {
-        for j in rows.active {
-            let v = y[j.i]
-            y[j.i] = 0.0
-            to[nz] = j
-            alpha[nz] = v
-            if v.abs() > TINY { nz += 1 }
-        }
+        for j in rows.active { nz = take(mut y, mut to, mut alpha, j, nz) }
     }
+    let row_of = inv.row_of.all()
+    let places = place.all()
+    let n = lp.n.to_u32()
     let none = lp.nowhere()
-    for k in 0..rho.nk {
-        let p = rho.ix[k]
-        let j = lp.slack(inv.row_of.at(p))
+    for p in at[0..rho.nk] {
+        let j = Var { i: n + row_of[p.i].i }
         to[nz] = j
-        alpha[nz] = rho.a.at(p)
-        if place.at(j).i >= none.i { nz += 1 }
+        alpha[nz] = value[p.i]
+        nz += if places[j.i].i >= none.i { 1 } else { 0 }
     }
     r.num = nz
 }

@@ -206,8 +206,11 @@ pub fn Tools.forget(mut t: Tools, inv: Inverse, keep: u64) {
             t.packed.slot_of.put(t.packed.pos_of[t.packed.num_slots], 0)
         }
     }
+    let eta = t.eta.view_of_mut()
+    let stride = t.stride
+    let at = inv.updates.pos.view_of()
     for e in keep..inv.updates.at.len() {
-        for q in inv.updates.start[e]..inv.updates.start[e + 1] { t.eta[inv.updates.pos[q].at() * t.stride + e] = 0.0 }
+        for p in at[inv.updates.start[e].to_u64()..inv.updates.start[e + 1].to_u64()] { eta[p.at() * stride + e] = 0.0 }
     }
 }
 /// Copies the updates of an inverse that has come back.
@@ -220,54 +223,62 @@ pub fn Tools.recall(mut t: Tools, inv: Inverse) {
 priv fn Packed.catch_up(mut c: Packed, u: Updates) {
     let end = if c.cols.len() > 0 { c.cols[c.cols.len() - 1].end } else { 0 }
     for e in c.cols.len()..u.at.len() {
-        let first = end
+        let first = end.to_u64()
         let slot = c.slot_of.at(u.at[e])
         let entries = (u.start[e + 1] - u.start[e]).to_u64()
-        grow(mut c.val, first.to_u64() + c.num_slots + entries + 8, 0.0)
-        for q in first.to_u64()..first.to_u64() + c.num_slots { c.val[q] = 0.0 }
+        let most = first + c.num_slots + entries + 8
+        grow(mut c.val, most, 0.0)
+        let num = c.num_slots
+        let v = c.val.view_of_mut()
+        let slot_of = c.slot_of.all_mut()
+        let pos_of = c.pos_of.view_of_mut()
+        let at = u.pos.view_of()
+        let val = u.val.view_of()
+        zero(mut v[first..most])
         for q in u.start[e]..u.start[e + 1] {
-            let p = u.pos[q]
-            let s = c.slot_of.at(p)
+            let p = at[q]
+            let s = slot_of[p.i]
             if s == 0 {
-                s = c.num_slots.to_u32()
-                c.slot_of.put(p, s)
-                c.pos_of[s] = p
-                c.num_slots += 1
+                s = num.to_u32()
+                slot_of[p.i] = s
+                pos_of[s] = p
+                num += 1
             }
-            c.val[first + s] = u.val[q]
+            v[first + s.to_u64()] = val[q]
         }
-        if 4 * entries >= c.num_slots {
-            end = first + ((c.num_slots.to_u32() + 7) / 8) * 8
-            for q in first + c.num_slots.to_u32()..end { c.val[q] = 0.0 }
-        }
+        c.num_slots = num
+        if 4 * entries >= num { end += ((num.to_u32() + 7) / 8) * 8 }
         c.cols.push(PackedColumn { inverse: u.inverse[e], at: u.at[e], slot, row_from: u.row_start[e], row_to: u.row_start[e + 1],
-            slots: c.num_slots.to_u32(), first, end })
+            slots: num.to_u32(), first: first.to_u32(), end })
     }
 }
+@inline(always)
+priv fn zero(mut a: [f64]) { for k in 0..a.len() { a[k] = 0.0 } }
 
-/// y += v * x, for lengths that are multiples of four.
+/// y += v * x
 @inline(always)
 priv fn add_scaled(mut y: [f64], v: [f64], x: f64) {
-    let f = std.simd.f64x4.splat(x)
-    let k: u64 = 0
     let n = y.len()
-    while k + 4 <= n {
-        let s = std.simd.f64x4.load_slice(y, k) + std.simd.f64x4.load_slice(v, k) * f
-        std.simd.f64x4.store_slice(s, mut y, k)
-        k += 4
-    }
+    let from = v[0..n]
+    for k in 0..n { y[k] += from[k] * x }
 }
 
 /// Applies all updates to `a`. The terms of a row are summed up and subtracted at once.
 priv fn Packed.apply(mut c: Packed, u: Updates, mut a: [f64]) {
     c.catch_up(u)
     let s = c.sums.view_of_mut()
-    for e in 0..c.cols.len() {
-        let q = c.cols[e]
+    let cols = c.cols.view_of()
+    let val = c.val.view_of()
+    let slot_of = c.slot_of.all()
+    let pos_of = c.pos_of.view_of()
+    let row_pos = u.row_pos.view_of()
+    let row_val = u.row_val.view_of()
+    for e in 0..cols.len() {
+        let q = cols[e]
         let x = a[q.at.i] - s[q.slot]
         for r in q.row_from..q.row_to {
-            let l = u.row_pos[r]
-            x -= u.row_val[r] * (a[l.i] - s[c.slot_of.at(l)])
+            let l = row_pos[r]
+            x -= row_val[r] * (a[l.i] - s[slot_of[l.i]])
         }
         x *= q.inverse
         a[q.at.i] = x
@@ -275,13 +286,13 @@ priv fn Packed.apply(mut c: Packed, u: Updates, mut a: [f64]) {
         if x == 0.0 { continue }
         if q.first < q.end {
             let n = (q.end - q.first).to_u64()
-            add_scaled(mut s[0..n], c.val.view_of()[q.first.to_u64()..q.end.to_u64()], x)
+            add_scaled(mut s[0..n], val[q.first.to_u64()..q.end.to_u64()], x)
         } else {
-            for r in u.start[e]..u.start[e + 1] { s[c.slot_of.at(u.pos[r])] += u.val[r] * x }
+            for r in u.start[e]..u.start[e + 1] { s[slot_of[u.pos[r].i]] += u.val[r] * x }
         }
     }
     for k in 1..c.num_slots {
-        a[c.pos_of[k].i] -= s[k]
+        a[pos_of[k].i] -= s[k]
         s[k] = 0.0
     }
     // Slot 0 and the padding are zero already, unless this solve overflowed
@@ -289,13 +300,41 @@ priv fn Packed.apply(mut c: Packed, u: Updates, mut a: [f64]) {
     for k in c.num_slots..c.num_slots + 8 { s[k] = 0.0 }
 }
 
+/// The set bits of a number below 16, in order.
+priv const BITS: [[u32; 4]; 16] = [[0, 0, 0, 0], [0, 0, 0, 0], [1, 0, 0, 0], [0, 1, 0, 0], [2, 0, 0, 0], [0, 2, 0, 0], [1, 2, 0, 0], [0, 1, 2, 0],
+    [3, 0, 0, 0], [0, 3, 0, 0], [1, 3, 0, 0], [0, 1, 3, 0], [2, 3, 0, 0], [0, 2, 3, 0], [1, 2, 3, 0], [0, 1, 2, 3]]
+
+@inline(always)
+priv fn put_four(mut to: [Pos], first: u32, of: [u32; 4]) {
+    to[0] = Pos { i: first + of[0] }
+    to[1] = Pos { i: first + of[1] }
+    to[2] = Pos { i: first + of[2] }
+    to[3] = Pos { i: first + of[3] }
+}
+
 /// Zeroes tiny values, lists the places of the others in ascending order and returns how many.
 priv fn list_nonzeros(mut a: [f64], mut ix: [Pos]) -> u64 {
+    let n = a.len()
     let nz: u64 = 0
-    for p in 0..a.len() {
+    let p: u64 = 0
+    let tiny = std.simd.f64x4.splat(TINY)
+    let zero = std.simd.f64x4.splat(0.0)
+    // Four at a time, without a branch on the values. Of the four places written only those that count stay
+    while p + 4 <= n {
+        let v = std.simd.f64x4.load_slice(a, p)
+        let keep = std.simd.f64x4.abs(v) > tiny
+        std.simd.f64x4.store_slice(std.simd.f64x4.select(keep, v, zero), mut a, p)
+        let bits = std.simd.boolx4.bitmask(keep)
+        let first = p.to_u32()
+        put_four(mut ix[nz..nz + 4], first, BITS[bits])
+        nz += std.u32.popcount(bits).to_u64()
+        p += 4
+    }
+    while p < n {
         let keep = a[p].abs() > TINY
-        ix[nz] = Pos { i: p.to_u32() }
+        ix[nz] = pos(p)
         if keep { nz += 1 } else { a[p] = 0.0 }
+        p += 1
     }
     nz
 }
@@ -342,13 +381,14 @@ pub fn ftran(inv: Inverse, mut t: Tools, cap: u64, mut v: nodelp.desk.Loaded, mu
             subtract(mut a, f.l_stream)
         }
         let u = f.u_stream.view_of()
+        let inverse = f.inverse.view_of()
         let k = f.us[end].to_u64()
         while k > 0 {
             k -= 1
             let e = u[k]
             a[e.i.i] -= e.v * a[e.t.i]
         }
-        for p in 0..end { a[p] *= f.inverse[p] }
+        for p in 0..end { a[p] *= inverse[p] }
     } else {
         nk = u_by_nonzeros(f, mut a, mut b, words, mut ix)
     }
@@ -385,19 +425,23 @@ pub fn ftran(inv: Inverse, mut t: Tools, cap: u64, mut v: nodelp.desk.Loaded, mu
 }
 
 priv fn l_by_nonzeros(f: Factor, mut a: [f64], mut b: [u64], words: u64, drop: f64) {
+    let ls = f.ls.view_of()
+    let li = f.li.view_of()
+    let lv = f.lv.view_of()
+    let l_cols = f.l_cols.view_of()
     for w in 0..words {
         let done: u64 = 0
         loop {
-            let q = b[w] & f.l_cols[w] & ~done
+            let q = b[w] & l_cols[w] & ~done
             if q == 0 { break }
             let s = q.trailing_zeros()
             done = done | (2 << s).wrapping_sub(1)
             let t = w * 64 + s
             let x = a[t]
             if x.abs() <= drop { continue }
-            for e in f.ls[t]..f.ls[t + 1] {
-                let i = f.li[e]
-                a[i.i] -= f.lv[e] * x
+            for e in ls[t]..ls[t + 1] {
+                let i = li[e]
+                a[i.i] -= lv[e] * x
                 set_bit(mut b, i)
             }
         }
@@ -405,6 +449,10 @@ priv fn l_by_nonzeros(f: Factor, mut a: [f64], mut b: [u64], words: u64, drop: f
 }
 
 priv fn u_by_nonzeros(f: Factor, mut a: [f64], mut b: [u64], words: u64, mut ix: [Pos]) -> u64 {
+    let us = f.us.view_of()
+    let ui = f.ui.view_of()
+    let uv = f.uv.view_of()
+    let inverse = f.inverse.view_of()
     let nk: u64 = 0
     let w = words
     while w > 0 {
@@ -418,13 +466,13 @@ priv fn u_by_nonzeros(f: Factor, mut a: [f64], mut b: [u64], words: u64, mut ix:
                 a[t] = 0.0
                 continue
             }
-            x *= f.inverse[t]
+            x *= inverse[t]
             a[t] = x
             ix[nk] = pos(t)
             nk += 1
-            for e in f.us[t]..f.us[t + 1] {
-                let i = f.ui[e]
-                a[i.i] -= f.uv[e] * x
+            for e in us[t]..us[t + 1] {
+                let i = ui[e]
+                a[i.i] -= uv[e] * x
                 set_bit(mut b, i)
             }
         }
@@ -435,8 +483,12 @@ priv fn u_by_nonzeros(f: Factor, mut a: [f64], mut b: [u64], words: u64, mut ix:
 /// The updates one by one. If not dense, lists the places that become nonzero and returns the length of the list.
 priv fn apply_sparse(u: Updates, mut a: [f64], mut ix: [Pos], listed: u64, dense: bool) -> u64 {
     let nk = listed
-    for e in 0..u.at.len() {
-        let r = u.at[e]
+    let ats = u.at.view_of()
+    let start = u.start.view_of()
+    let at = u.pos.view_of()
+    let val = u.val.view_of()
+    for e in 0..ats.len() {
+        let r = ats[e]
         let x = a[r.i]
         if u.joined[e] {
             for q in u.row_start[e]..u.row_start[e + 1] { x -= u.row_val[q] * a[u.row_pos[q].i] }
@@ -454,16 +506,16 @@ priv fn apply_sparse(u: Updates, mut a: [f64], mut ix: [Pos], listed: u64, dense
         x *= u.inverse[e]
         a[r.i] = x
         if dense {
-            for q in u.start[e]..u.start[e + 1] { a[u.pos[q].i] -= u.val[q] * x }
+            for q in start[e]..start[e + 1] { a[at[q].i] -= val[q] * x }
         } else {
-            for q in u.start[e]..u.start[e + 1] {
-                let i = u.pos[q]
+            for q in start[e]..start[e + 1] {
+                let i = at[q]
                 let old = a[i.i]
                 if old == 0.0 {
                     ix[nk] = i
                     nk += 1
                 }
-                a[i.i] = marked(old - u.val[q] * x)
+                a[i.i] = marked(old - val[q] * x)
             }
         }
     }
@@ -507,8 +559,9 @@ pub fn btran(inv: Inverse, mut t: Tools, rows: RowLists, place: Table<Var, Pos>,
     }
     let words = (k0 >> 6) + 1
     let kk: u64 = 0
+    let inverse = f.inverse.view_of()
     if dense {
-        for q in start..k0 { a[q] *= f.inverse[q] }
+        for q in start..k0 { a[q] *= inverse[q] }
         let us = f.u_stream.view_of()
         for e in us[f.us[start].to_u64()..us.len()] { a[e.t.i] -= e.v * a[e.i.i] }
         let ls = f.l_stream.view_of()
@@ -524,6 +577,13 @@ pub fn btran(inv: Inverse, mut t: Tools, rows: RowLists, place: Table<Var, Pos>,
             norm += x * x
         }
     } else {
+        let urs = f.urs.view_of()
+        let uri = f.uri.view_of()
+        let urv = f.urv.view_of()
+        let lrs = f.lrs.view_of()
+        let lri = f.lri.view_of()
+        let lrv = f.lrv.view_of()
+        let l_rows = f.l_rows.view_of()
         for w in 0..words {
             while b[w] != 0 {
                 let q = w * 64 + b[w].trailing_zeros()
@@ -533,12 +593,12 @@ pub fn btran(inv: Inverse, mut t: Tools, rows: RowLists, place: Table<Var, Pos>,
                     a[q] = 0.0
                     continue
                 }
-                y *= f.inverse[q]
+                y *= inverse[q]
                 a[q] = y
                 set_bit(mut b2, pos(q))
-                for e in f.urs[q]..f.urs[q + 1] {
-                    let i = f.uri[e]
-                    a[i.i] -= f.urv[e] * y
+                for e in urs[q]..urs[q + 1] {
+                    let i = uri[e]
+                    a[i.i] -= urv[e] * y
                     set_bit(mut b, i)
                 }
             }
@@ -548,15 +608,15 @@ pub fn btran(inv: Inverse, mut t: Tools, rows: RowLists, place: Table<Var, Pos>,
             w -= 1
             let done: u64 = 0
             loop {
-                let q = b2[w] & f.l_rows[w] & ~done
+                let q = b2[w] & l_rows[w] & ~done
                 if q == 0 { break }
                 let s = 63 - q.leading_zeros()
                 done = done | ~((1 << s) - 1)
                 let r = w * 64 + s
                 let y = a[r]
-                for e in f.lrs[r]..f.lrs[r + 1] {
-                    let i = f.lri[e]
-                    a[i.i] -= f.lrv[e] * y
+                for e in lrs[r]..lrs[r + 1] {
+                    let i = lri[e]
+                    a[i.i] -= lrv[e] * y
                     set_bit(mut b2, i)
                 }
             }
@@ -691,13 +751,16 @@ pub fn Inverse.update(mut inv: Inverse, mut t: Tools, rows: RowLists, place: Tab
     inv.updates.at.push(np)
     inv.updates.inverse.push(1.0 / alpha)
     let a = v.a.all()
-    for k in 0..v.nk {
-        let p = v.ix[k]
+    let eta = t.eta.view_of_mut()
+    let stride = t.stride
+    inv.updates.pos.reserve(v.nk)
+    inv.updates.val.reserve(v.nk)
+    for p in v.ix.view_of()[0..v.nk] {
         if p == r { continue }
         let x = a[p.i]
         inv.updates.pos.push(p)
         inv.updates.val.push(x)
-        t.eta[p.at() * t.stride + e] = x
+        eta[p.at() * stride + e] = x
     }
     inv.updates.start.push(inv.updates.pos.len().to_u32())
     np
@@ -819,14 +882,16 @@ pub fn SlackPart.subtract(s: SlackPart, plain: bool, mut v: nodelp.desk.Loaded) 
     let ns = v.num_touched
     let at = s.at.view_of()
     let val = s.val.view_of()
-    for k in 0..v.nk {
-        let p = v.ix[k]
+    let start = s.start.all()
+    let end = s.end.all()
+    let touched = v.touched.view_of_mut()
+    for p in v.ix.view_of()[0..v.nk] {
         let f = - a[p.i]
-        for e in s.start.at(p)..s.end.at(p) {
+        for e in start[p.i]..end[p.i] {
             let i = at[e]
             let old = a[i.i]
             let new = old + val[e] * f
-            v.touched[ns] = i
+            touched[ns] = i
             if old == 0.0 { ns += 1 }
             a[i.i] = if plain { new } else { marked(new) }
         }
@@ -859,12 +924,21 @@ pub fn SlackPart.sums(s: SlackPart, u: Updates, k0: u64, active: u64, mut bits: 
 @inline(always)
 priv fn SlackPart.column(s: SlackPart, p: Pos, mut a: [f64]) {
     let f = - a[p.i]
-    for e in s.start.at(p)..s.end.at(p) { a[s.at[e].i] += s.val[e] * f }
+    let from = s.start.at(p).to_u64()
+    let to = s.end.at(p).to_u64()
+    let at = s.at.view_of()[from..to]
+    let val = s.val.view_of()[from..to]
+    for e in 0..at.len() { a[at[e].i] += val[e] * f }
 }
 @inline(always)
 priv fn SlackPart.run(s: SlackPart, p: u64, q: u64, mut a: [f64]) {
     if p == q { return }
-    for e in s.start.at(pos(p))..s.end.at(pos(q - 1)) { a[s.at[e].i] -= s.val[e] * a[s.col[e].i] }
+    let from = s.start.at(pos(p)).to_u64()
+    let to = s.end.at(pos(q - 1)).to_u64()
+    let at = s.at.view_of()[from..to]
+    let val = s.val.view_of()[from..to]
+    let col = s.col.view_of()[from..to]
+    for e in 0..at.len() { a[at[e].i] -= val[e] * a[col[e].i] }
 }
 /// The tools' bit set is free between solves.
 pub fn Tools.slack_sums(mut t: Tools, inv: Inverse, stream: bool, mut v: nodelp.desk.Loaded) {
@@ -874,13 +948,15 @@ pub fn Tools.slack_sums(mut t: Tools, inv: Inverse, stream: bool, mut v: nodelp.
 /// Moves the values on the slack rows from `a` to `sl`, without the tiny ones, and lists their rows.
 pub fn pack(mut v: nodelp.desk.Loaded) {
     let a = v.a.all_mut()
+    let ix = v.ix.view_of_mut()
+    let sl = v.sl.view_of_mut()
+    let nk = v.nk
     let nz: u64 = 0
-    for k in 0..v.num_touched {
-        let i = v.touched[k]
+    for i in v.touched.view_of()[0..v.num_touched] {
         let t = a[i.i]
         a[i.i] = 0.0
-        v.ix[v.nk + nz] = i
-        v.sl[nz] = t
+        ix[nk + nz] = i
+        sl[nz] = t
         if t.abs() > TINY { nz += 1 }
     }
     v.nz = v.nk + nz

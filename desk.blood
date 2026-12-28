@@ -69,8 +69,8 @@ pub fn Desk.wipe(mut d: Desk, move v: Loaded) {
     let Loaded { a, ix, nz, nk, sl, packed, ascending, touched, num_touched } = move v
     let num = if packed { nk } else { nz }
     let x = a.all_mut()
-    for k in 0..num { x[ix[k].i] = 0.0 }
-    for k in 0..num_touched { x[touched[k].i] = 0.0 }
+    for p in ix.view_of()[0..num] { x[p.i] = 0.0 }
+    for p in touched.view_of()[0..num_touched] { x[p.i] = 0.0 }
     d.free.push(Sheet { a: move a, ix: move ix, sl: move sl, touched: move touched })
 }
 

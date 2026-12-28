@@ -865,12 +865,20 @@ priv fn Kernel.steepest_edge(mut k: Kernel, s: Pivot, col: nodelp.desk.Loaded, m
     let step = Step { by: s.by, own: s.weight / (s.alpha * s.alpha), cross: -2.0 / s.alpha }
     k.places.move_active(step, k.inv.active, col, tau)
     if by_row <= by_col {
+        let t = tau.a.all()
+        let start = k.rows.start.view_of()
+        let active_end = k.rows.active_end.all()
+        let row_of = k.inv.row_of.all()
+        let place = k.place.all()
+        let cols = k.rows.col.view_of()
+        let vals = k.rows.val.view_of()
+        let sums = k.spare.view_of_mut()
+        let at = col.ix.view_of()[col.nk..col.nz]
         for e in 0..num {
-            let p = col.ix[col.nk + e]
-            let i = k.inv.row_of.at(p)
-            let v = tau.a.at(p)
-            for f in k.rows.active_end.at(i)..k.rows.start[i.i + 1] { v -= k.rows.val[f] * tau.a.at(k.place.at(k.rows.col[f])) }
-            k.spare[e] = v
+            let i = row_of[at[e].i]
+            let v = t[at[e].i]
+            for f in active_end[i.i]..start[i.i + 1] { v -= vals[f] * t[place[cols[f].i].i] }
+            sums[e] = v
         }
         k.places.move_slacks(step, col, k.spare)
         k.desk.wipe(move tau)
@@ -897,14 +905,20 @@ priv fn Kernel.slack_entries(k: Kernel, v: nodelp.desk.Loaded, enough: u64) -> u
     let all = 2 * v.nk > k.inv.active
     let end = if all { k.inv.active } else { v.nk }
     let sum: u64 = 0
+    let from = k.inv.slacks.start.all()
+    let to = k.inv.slacks.end.all()
     let e: u64 = 0
     while e < end && sum < enough {
         let last = if e + 64 < end { e + 64 } else { end }
-        while e < last {
-            let p = if all { pos(e) } else { v.ix[e] }
-            if !all || v.a.at(p) != 0.0 { sum += (k.inv.slacks.end.at(p) - k.inv.slacks.start.at(p)).to_u64() }
-            e += 1
+        let some: u32 = 0
+        if all {
+            let a = v.a.all()
+            for p in e..last { some += if a[p] != 0.0 { to[p] - from[p] } else { 0 } }
+        } else {
+            for p in v.ix.view_of()[e..last] { some += to[p.i] - from[p.i] }
         }
+        e = last
+        sum += some.to_u64()
     }
     sum
 }
