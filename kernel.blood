@@ -974,3 +974,6 @@ pub fn Kernel.status(k: Kernel) -> Table<Var, Status> {
     }
     move s
 }
+
+/// Whether every work vector is back on the desk and zero, as it has to be between solves.
+pub fn Kernel.is_tidy(k: Kernel) -> bool { k.desk.num_free() >= 4 && k.desk.is_clean() }

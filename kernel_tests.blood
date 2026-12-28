@@ -1,0 +1,139 @@
+namespace nodelp
+
+/// A small LP whose columns all have finite bounds, so that it has an optimum or no point at all.
+fn draw_model(mut t: std.Tape) -> Model {
+    let n = 1 + t.pick(6)
+    let m = 1 + t.pick(5)
+    let small = [0.0f64, 1.0, -1.0, 2.0, -2.0, 3.0, 0.5]
+    let q = Model { n, m, start: [0], index: [], value: [], cost: [], lower: [], upper: [], row_lower: [], row_upper: [], offset: 0.0 }
+    for j in 0..n {
+        for i in 0..m {
+            let v = small[t.pick(7)]
+            if v != 0.0 {
+                q.index.push(row(i))
+                q.value.push(v)
+            }
+        }
+        q.start.push(q.index.len().to_u32())
+        q.cost.push(small[t.pick(7)])
+        q.lower.push(0.0)
+        q.upper.push((1 + t.pick(5)).to_f64())
+    }
+    for i in 0..m {
+        let b = t.pick(9).to_f64() - 2.0
+        let kind = t.pick(3)
+        q.row_lower.push(if kind == 0 { -INF } else { b })
+        q.row_upper.push(if kind == 1 { INF } else { b })
+    }
+    move q
+}
+fn slack_basis(q: Model) -> Table<Var, Status> {
+    let s: Table<Var, Status> = Table.filled(q.n + q.m, Status.Lower)
+    for i in 0..q.m { s.put(var(q.n + i), .Basic) }
+    move s
+}
+/// The least that `v` times a value within the bounds can be.
+fn least_of(v: f64, l: f64, u: f64) -> f64 { if v.abs() < 1.0e-9 { 0.0 } else if v > 0.0 { v * l } else { v * u } }
+
+/// Checks an answer against the LP alone. An optimum needs a feasible point and duals that prove its value; a
+/// verdict of infeasible needs weights of the rows that no point within the bounds can meet.
+fn proves(k: Kernel, q: Model, lower: Vec<f64>, upper: Vec<f64>, end: End) -> bool {
+    // Either sign of the weights is a proof
+    if end == .Infeasible { return certifies(k, q, lower, upper, end, 1.0) || certifies(k, q, lower, upper, end, -1.0) }
+    certifies(k, q, lower, upper, end, 1.0)
+}
+fn certifies(k: Kernel, q: Model, lower: Vec<f64>, upper: Vec<f64>, end: End, sign: f64) -> bool {
+    let bound = 0.0
+    let value = 0.0
+    let activity = Vec.filled<f64>(q.m, 0.0)
+    let infeasible = end == .Infeasible
+    if end != .Optimal && !infeasible { return false }
+    let y: Vec<f64> = []
+    for i in 0..q.m { y.push(if infeasible { sign * k.answer.ray.at(row(i)) } else { k.answer.dual.at(var(q.n + i)) }) }
+    for j in 0..q.n {
+        let x = k.answer.value.at(var(j))
+        let z = if infeasible { 0.0 } else { q.cost[j] }
+        for e in q.start[j]..q.start[j + 1] {
+            activity[q.index[e].i] += q.value[e] * x
+            z -= q.value[e] * y[q.index[e].i]
+        }
+        value += q.cost[j] * x
+        bound += least_of(z, lower[j], upper[j])
+        if !infeasible && (x < lower[j] - 1.0e-6 || x > upper[j] + 1.0e-6) { return false }
+    }
+    for i in 0..q.m {
+        bound += least_of(y[i], q.row_lower[i], q.row_upper[i])
+        if !infeasible && (activity[i] < q.row_lower[i] - 1.0e-6 || activity[i] > q.row_upper[i] + 1.0e-6) { return false }
+    }
+    if infeasible { bound > 1.0e-7 } else { (bound - value).abs() < 1.0e-5 }
+}
+fn same_bits(a: Table<Var, f64>, b: Table<Var, f64>) -> bool {
+    for j in 0..a.len() { if a.at(var(j)).to_bits() != b.at(var(j)).to_bits() { return false } }
+    true
+}
+
+test "an answer proves itself and leaves the desk clean" (seed: u64, mut t: std.Tape) {
+    let q = draw_model(mut t)
+    let k = Kernel.new(q, Options {})
+    provide { Work.Off, Halt.Never } {
+        k.cold(slack_basis(q), q.lower, q.upper, 1000)?
+        let end = k.solve(1000)?
+        assert proves(k, q, q.lower, q.upper, end)
+        assert k.is_tidy()
+        // a branching: one column to a part of its range
+        let upper = q.upper.clone()
+        let j = t.pick(q.n)
+        upper[j] = 0.0
+        if end == .Optimal {
+            k.set_bounds(q.lower, upper)
+            let next = k.solve(1000)?
+            assert proves(k, q, q.lower, upper, next)
+            assert k.is_tidy()
+        }
+    }
+}
+
+test "a return to a snapshot repeats a solve to the bit" (seed: u64, mut t: std.Tape) {
+    let q = draw_model(mut t)
+    let k = Kernel.new(q, Options {})
+    provide { Work.Off, Halt.Never } {
+        k.cold(slack_basis(q), q.lower, q.upper, 1000)?
+        if k.solve(1000)? == .Optimal {
+            let status = k.status()
+            let mark = k.snapshot([s == .Basic for s in status.all()])
+            k.restore(mark, .Exact)?
+            let upper = q.upper.clone()
+            upper[t.pick(q.n)] = 0.0
+            k.set_bounds(q.lower, upper)
+            let p0 = k.pivots
+            let first = k.solve(1000)?
+            let p1 = k.pivots
+            let value = k.answer.value.clone()
+            k.restore(mark, .Exact)?
+            k.set_bounds(q.lower, upper)
+            let second = k.solve(1000)?
+            assert first == second
+            assert k.pivots - p1 == p1 - p0
+            assert first != .Optimal || same_bits(value, k.answer.value)
+        }
+    }
+}
+
+test "a stale mark is refused" {
+    let q = Model { n: 1, m: 1, start: [0, 1], index: [row(0)], value: [1.0], cost: [-1.0], lower: [0.0], upper: [4.0], row_lower: [-INF], row_upper: [2.0], offset: 0.0 }
+    let k = Kernel.new(q, Options {})
+    provide { Work.Off, Halt.Never } {
+        k.cold(slack_basis(q), q.lower, q.upper, 100)?
+        assert k.solve(100)? == .Optimal
+        assert k.answer.value.at(var(0)) == 2.0
+        let first = k.snapshot([true, false])
+        k.keep() // a mark alone would not outlive the next one
+        let later = k.snapshot([true, false])
+        k.restore(first, .Exact)?
+        k.keep()
+        let newer = k.snapshot([true, false]) // in the place that the stale one names
+        k.keep()
+        assert try { k.restore(later, .Exact)? } is .Err(_)
+        assert try { k.restore(newer, .Exact)? } is .Ok(_)
+    }
+}
