@@ -19,8 +19,24 @@ long on one core (exploratory: 59 recordings, 3 rounds, 95% interval 1.232 to 1.
 | `basis`, `kernel`, `primal`, `history` | pricing and ratio test, the dual simplex, the primal clean-up, snapshots |
 | `replay/main` | the driver that is compared with C++ |
 
+## Compare with C++
+
+`tools/env.sh` says which variables to set. Then:
+
+    tools/build.sh                # needs HIGHS and HIGHS_BUILD
+    tools/sessions.sh             # generated requests
+    tools/record.sh FILE.mps...   # requests of real solves, optional; needs RECORDER
+    tools/cmp.sh                  # bit for bit
+    tools/time.py OUT.json 3 BIN/cpp-replay BIN/blood-replay
+    tools/plant.py                # plants mistakes one by one and says what finds each
+
+`tools/cc-unchecked.sh` is a diagnostic: as `BLOOD_CC` it drops the bounds and overflow traps, to measure what they cost.
+The recordings aren't in the repository; they are 1-thread solves of permitted models, 20 seconds each.
+
 Not ported: the certificate and the hook into the search (`HighsNodeLpHook.h`, `HighsLpProof.h`), `InverseRows`, the
 frozen copies for trials ahead, `inverseRow`, `correctDuals`, the byte limit on snapshots and the lane prices of the clock.
 
 Never pass a value and a `mut` borrow of the same value in one call: Blood 0.0.25 evaluates `h(p, g(mut p))` in the wrong
 order without a word.
+
+MIT, as HiGHS, from which this is derived.

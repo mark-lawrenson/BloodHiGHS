@@ -3,7 +3,7 @@
 ratio of times to the first build. Geometric mean over files, bootstrap interval over files."""
 import glob, json, math, os, random, subprocess, sys
 out, rounds, bins = sys.argv[1], int(sys.argv[2]), sys.argv[3:]
-files = sorted(f for f in glob.glob('/tmp/rec/*.bin'))
+files = sorted(f for f in glob.glob(os.environ.get('RECORDINGS', '/tmp/highs-blood/recordings') + '/*.bin'))
 only = os.environ.get('ONLY')
 if only: files = [f for f in files if os.path.basename(f)[:-4] in only.split(',')]
 t = {}

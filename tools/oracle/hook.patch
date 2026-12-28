@@ -1,0 +1,36 @@
+diff --git a/highs/mip/HighsNodeLpHook.h b/highs/mip/HighsNodeLpHook.h
+index 8eb29c4a1..7ffca4335 100644
+--- a/highs/mip/HighsNodeLpHook.h
++++ b/highs/mip/HighsNodeLpHook.h
+@@ -33,6 +33,7 @@
+ #include "Highs.h"
+ #include "mip/HighsLpProof.h"
+ #include "mip/HighsNodeLp.h"
++#include "mip/NodeLpRecord.h"
+ #include "mip/HighsNodeLpRows.h"
+ #include "mip/HighsTrialsAhead.h"
+ 
+@@ -47,6 +48,7 @@ struct NodeLpHook {
+   nodelp::HighsNodeLp K;
+   nodelp::InverseRows rows;  // of the basis inverse in K
+   int64_t version = -1;
++  NodeLpRecorder recorder;
+   // the kernel stands at the basis that the Highs instance holds
+   bool live = false;
+   // the kernel goes on from an optimum or a cutoff that certify refuses
+@@ -655,6 +657,7 @@ inline bool NodeLpHook::solve(Highs& highs, const int64_t lp_version,
+        cost_ != lp.col_cost_)) {
+     if (ahead) ahead->lpChanges();
+     load(lp);
++    recorder.lp(lp);
+     HighsWorkClock::add(HighsWorkClock::kNodeLpLoadEntry,
+                         int64_t{n} + m + lp.a_matrix_.numNz());
+     version = lp_version;
+@@ -666,6 +669,7 @@ inline bool NodeLpHook::solve(Highs& highs, const int64_t lp_version,
+                  : nodelp::INF;
+   const int64_t iteration0 = K.its;
+   const HighsInt limit = highs.options_.simplex_iteration_limit;
++  recorder.request(lp, basis, K.cutoff, limit, (branching ? 1 : 0) | (fixed ? 2 : 0) | (second_try ? 4 : 0));
+   const HighsInt first_limit = std::min(limit, HighsInt{kMaxIteration});
+   int status = nodelp::kFail;
+   bool ok = true;
