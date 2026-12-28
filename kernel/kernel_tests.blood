@@ -164,3 +164,85 @@ test "a log hears of a solve and changes no bit" (seed: u64, mut t: std.Tape) {
     assert a.pivots == b.pivots
     assert end != .Optimal || same_bits(a.answer.value, b.answer.value)
 }
+
+/// Two kernels on two threads, each with its own services: a kernel moves to a thread, or stays with one.
+fn solve_alone(q: Model) -> Result<Vec<u64>, Lost> {
+    let k = Kernel.new(q, Options {})
+    provide { Silent, Limits.Usual(INF) } {
+        try {
+            k.cold(slack_basis(q), nodelp.bounds.owns(q.lower), nodelp.bounds.owns(q.upper), 1000)?
+            let _ = k.solve(1000)?
+            [x.v.to_bits() for x in k.answer.value.all()]
+        }
+    }
+}
+fn assignment(n: u64) -> Model {
+    let q = Model { n: n * n, m: 2 * n, start: [0], index: [], value: [], cost: [], lower: [], upper: [], row_lower: [], row_upper: [], offset: 0.0 }
+    for i in 0..n {
+        for j in 0..n {
+            q.index.push(row(i))
+            q.index.push(row(n + j))
+            q.value.push(1.0)
+            q.value.push(1.0)
+            q.start.push(q.index.len().to_u32())
+            q.cost.push(((i * 7 + j * 11) % 13).to_f64())
+            q.lower.push(0.0)
+            q.upper.push(1.0)
+        }
+    }
+    for i in 0..2 * n {
+        q.row_lower.push(1.0)
+        q.row_upper.push(1.0)
+    }
+    move q
+}
+
+test "solves on several threads give the bits of one" {
+    let models = [assignment(4 + k) for k in 0..8u64]
+    let one = [solve_alone(q) for q in models]
+    provide { std.tasks.PoolTasks } {
+        let many = std.tasks.par_map(models) { q => solve_alone(q) }
+        for k in 0..models.len() {
+            let .Ok(a) = one[k] else { assert false
+                continue }
+            let .Ok(b) = many[k] else { assert false
+                continue }
+            assert a == b
+        }
+    }
+}
+
+test "a warm solve takes no memory" {
+    let q = assignment(9)
+    let k = Kernel.new(q, Options {})
+    let lower = nodelp.bounds.owns(q.lower)
+    let upper = nodelp.bounds.owns(q.upper)
+    let less = upper.clone()
+    provide { Silent, Limits.Usual(INF) } {
+        k.cold(slack_basis(q), lower, upper, 1000)?
+        assert k.solve(1000)? == .Optimal
+        // columns that the optimum uses, so that their loss takes pivots
+        let used: u64 = 0
+        for j in 0..q.n {
+            if used < 3 && k.answer.value.at(var(j)).v > 0.5 {
+                less[j] = nodelp.bounds.own(0.0)
+                used += 1
+            }
+        }
+        let mark = k.snapshot([s == .Basic for s in k.status().all()])
+        let taken: u64 = 0
+        let pivots: u64 = 0
+        for round in 0..4u64 {
+            k.restore(mark, .Quick)?
+            let _ = k.keep()
+            let p0 = k.pivots
+            let a0 = std.perf.heap_allocs()
+            k.set_bounds(lower, less)
+            assert k.solve(1000)? == .Optimal
+            taken = std.perf.heap_allocs() - a0
+            pivots = k.pivots - p0
+        }
+        assert pivots > 0
+        assert taken == 0
+    }
+}

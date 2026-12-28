@@ -355,17 +355,20 @@ priv fn Kernel.take_row(mut k: Kernel, i: Row, v: f64) {
         k.d.put(j, k.d.at(j) - k.rows.val[q] * v)
     }
 }
+/// The vector is on an arena: it is gone at the end of the block, and no reference to it gets out.
 priv fn Kernel.add_duals(mut k: Kernel) {
-    let y: Table<Pos, f64> = Table.filled<Pos, f64>(k.inv.active, 0.0)
-    for q in 0..k.inv.active { y.put(pos(q), k.d.at(k.places.basic.at(pos(q)))) }
-    solve_duals(k.inv, mut y.all_mut())
-    for q in 0..k.inv.active {
-        let v = y.at(pos(q))
-        if v == 0.0 { continue }
-        let i = k.inv.row_of.at(pos(q))
-        let j = k.lp.slack(i)
-        k.d.put(j, k.d.at(j) - v)
-        k.take_row(i, v)
+    provide { std.mem.Arena } {
+        let y = std.slice.new<f64>(k.inv.active, 0.0)
+        for q in 0..k.inv.active { y[q] = k.d.at(k.places.basic.at(pos(q))) }
+        solve_duals(k.inv, mut y)
+        for q in 0..k.inv.active {
+            let v = y[q]
+            if v == 0.0 { continue }
+            let i = k.inv.row_of.at(pos(q))
+            let j = k.lp.slack(i)
+            k.d.put(j, k.d.at(j) - v)
+            k.take_row(i, v)
+        }
     }
 }
 

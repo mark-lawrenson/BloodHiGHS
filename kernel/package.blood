@@ -1,0 +1,2 @@
+/// No file, clock, random source, environment or output: the compiler refuses a kernel that provides one.
+Package { name: "nodelp", caps: [], test_caps: [.Scheduler] }

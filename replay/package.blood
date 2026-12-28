@@ -1,0 +1,1 @@
+Package { name: "replay", deps: [Dep { name: "nodelp", source: .Path { path: "../kernel" } }], caps: [.Fs, .Stdio, .Env] }
